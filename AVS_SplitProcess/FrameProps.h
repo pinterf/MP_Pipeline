@@ -30,6 +30,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// The property stream (and the shared memory layout) are written in the native byte order with
+// memcpy, so "little-endian" above holds only on a little-endian build. Every supported platform
+// is (x86, x64, ARM64; MSVC is little-endian only). AVS_ENDIANNESS comes from avs/config.h, the
+// same value AviSynth+ reports at runtime with GetEnvProperty(AEP_HOST_SYSTEM_ENDIANNESS)
+// (since AviSynth+ 3.7.1, interface V8.1; earlier cores throw "Invalid property request.").
+// A big-endian port would need byte swapping here first.
+static_assert(AVS_ENDIANNESS[0] == 'l', "MP_Pipeline supports little-endian systems only.");
+
 static const uint32_t FRAMEPROPS_MAGIC = 0x5046504D; // "MPFP"
 static const uint16_t FRAMEPROPS_FORMAT_VERSION = 1;
 static const size_t FRAMEPROPS_HEADER_SIZE = 24;
