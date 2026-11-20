@@ -194,7 +194,8 @@ In development (after 2.1). Runs the block on another machine, started by the ag
 (MP_Pipeline.dll.slave.exe --agent, default port 22055); the frames, frame properties and audio
 come over TCP. For now in the first block only. host: a name of the [hosts] section of
 MP_Pipeline_remote.ini, a host name or an address. The block's paths must be valid on that machine
-(UNC paths: \\server\share\...). Setup, security and limits: README.md, "Remote blocks (network)".
+(UNC paths: \\server\share\...). Setup, security, firewall, antivirus warnings and limits:
+README.md, "Remote blocks (network)".
 
 #######################################################
 

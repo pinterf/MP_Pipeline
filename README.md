@@ -126,9 +126,8 @@ allow = 192.168.1.0/24       ; default: this machine only (127.0.0.1, ::1)
 max_sessions = 4
 ```
 
-- One port (default 22055): open it on the agent's machine only, e.g.
-  `netsh advfirewall firewall add rule name="MP_Pipeline agent" dir=in action=allow protocol=TCP localport=22055 remoteip=192.168.1.0/24`.
-  The master opens every connection and needs no inbound rule.
+- One port (default 22055), on the agent's machine only: the master opens every connection and
+  needs no inbound rule. See [Firewall](#firewall).
 - The block's script runs on the agent's machine: its paths must be valid there. Use UNC paths
   (`\\server\share\...`): an agent running elevated or as a service does not see the user's
   mapped drives. Plugins: those of that machine (autoload, or LoadPlugin paths valid there).
@@ -143,6 +142,97 @@ max_sessions = 4
   network), several hosts for one block.
 - MPP_TRANSPORT=tcp (environment) runs every local hop over TCP on 127.0.0.1 too: a test of the
   network code on one machine.
+
+### Firewall
+
+The agent's machine needs one inbound rule, for the agent's port. The master's machine needs none.
+The plugin itself never listens on the network: with MPP_TRANSPORT=tcp it listens on 127.0.0.1 only,
+which no firewall asks about. Both the firewall and the agent's allow list have to let a master in.
+
+Windows (Vista and newer):
+
+- The first time the agent listens on a network address (not 127.0.0.1), Windows Defender Firewall
+  asks whether to allow "SplitProcess_Slave MP_Pipeline helper" on private and public networks.
+  Allowing needs administrator rights.
+- Cancelling the prompt is not neutral: Windows then adds inbound *block* rules for the program, and
+  a block rule wins over every allow rule, also over a port rule added later. When the master gets
+  a timeout although the port rule is there, look for a block rule of MP_Pipeline.dll.slave.exe in
+  wf.msc, Inbound Rules, and delete it.
+- The prompt's rules belong to the executable's path: a moved plugin folder, or a new release
+  unpacked elsewhere, asks again. A port rule does not depend on the path:
+
+  ```
+  netsh advfirewall firewall add rule name="MP_Pipeline agent" dir=in action=allow protocol=TCP localport=22055 remoteip=192.168.1.0/24
+  ```
+
+  `remoteip=localsubnet` works too. Without `profile=` the rule applies to private and public
+  networks alike.
+
+Windows XP (SP2, SP3), in place of the netsh line above:
+
+```
+netsh firewall add portopening protocol=TCP port=22055 name="MP_Pipeline agent" mode=ENABLE scope=CUSTOM addresses=192.168.1.0/255.255.255.0
+```
+
+Linux:
+
+```
+sudo ufw allow from 192.168.1.0/24 to any port 22055 proto tcp
+sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.1.0/24" port port="22055" protocol="tcp" accept' && sudo firewall-cmd --reload
+```
+
+Security suites that also control outgoing connections may ask on the master's machine. There
+the connections are opened by the host application (VirtualDub2, AvsPmod, ffmpeg, an encoder), and
+by MP_Pipeline.dll.slave.exe when the block after the remote one is not the last one.
+
+### Antivirus and SmartScreen
+
+Since 2.2 the slave executable can do what remote access tools do: listen on a port, receive a
+script over the network and run it, start processes and hand sockets over to them. It is not
+signed. Heuristic and behaviour based engines may flag or quarantine it, e.g. as a generic or
+"potentially unwanted" detection, most likely when the agent starts listening. The same file is
+the local slave, so a quarantined slave breaks every MP_Pipeline script, not only the remote ones
+(the slave can't be started).
+
+- Get the release from the project's GitHub release page only.
+- When a file is quarantined: report it to the vendor as a false positive (Microsoft:
+  https://www.microsoft.com/wdsi/filesubmission), restore it, and if needed exclude that file or the
+  plugin folder. An exclusion is a trust decision: make it only for a copy from the release page.
+- SmartScreen ("Windows protected your PC") can appear when a downloaded executable is started from
+  Explorer. Properties, Unblock (or PowerShell `Unblock-File`) removes the download mark. The plugin
+  starts its slaves itself, SmartScreen does not check those starts.
+- With Smart App Control on (Windows 11), unsigned programs and plugins are blocked altogether: this
+  hits AviSynth plugins in general, not only MP_Pipeline.
+
+The engines are not entirely wrong about the capability: the agent runs the scripts it is sent. Set
+a long token, keep the allow list narrow, keep the port closed to the internet, run the agent as a
+normal user, and stop it when it is not needed.
+
+### History: TCPDeliver
+
+AviSynth 2.5 had a network transport: TCPDeliver by Klaus Post (2004). `TCPServer(clip, port)`
+served a clip (default port 22050), `TCPSource(host, port, compression)` fetched its frames and
+audio in another AviSynth instance, on the same or another machine. It is not part of AviSynth+
+(only its documentation page is still there).
+
+MP_Pipeline 0.2 and 0.3 (2011) used a patched TCPDeliver as the transport between their local
+processes: several clips per server, a thread-safe server. Shared memory replaced it in 2012. What
+is left of it is the design: frame prefetching (`max_cache_frames`, `cache_behind`) started in the
+patched TCPServer, and the requests of the shared memory transport (video info, frame, parity,
+audio) are TCPDeliver's. `### remote` uses no code of it.
+
+| | TCPDeliver | `### remote` |
+| --- | --- | --- |
+| Remote side | Started by hand: a script with TCPServer, open in an application on that machine | Started by the agent: the master sends the block's script, the agent starts the slaves |
+| Who connects | The client connects to the server | The master opens every connection, the master's machine needs no inbound rule |
+| Ports | One per server (default 22050) | One for the agent (default 22055), each connection is handed over to its slave |
+| Authentication | None (anyone reaching the port could read the clip, but not run anything) | Challenge / response, HMAC-SHA256 with a shared token; address allow list |
+| Lifetime | As long as the server's application is open | The agent ends the slaves when the master ends, crashes or is silent for 10 s |
+| Compression | None, or delta + LZO, Huffman, GZip, RLE | None for now (the frame message has room for it) |
+| Formats | AviSynth 2.5: YV12, YUY2, RGB, audio | Every AviSynth+ format, frame properties, audio |
+| Platforms | Windows | Windows (XP to 11, x86, x64, ARM64), Linux |
+| Clients | Several clients per server | One master per session, several sessions per agent |
+| Encryption | None | None |
 
 ## Building
 
