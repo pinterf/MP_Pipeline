@@ -34,6 +34,13 @@
 #include <vector>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 extern char** environ;
 
@@ -284,7 +291,7 @@ ChildInput::~ChildInput()
     close_fd_handle(_handle);
 }
 
-ChildProcess::ChildProcess() : _process(NULL), _input_write(NULL), _output_read(NULL)
+ChildProcess::ChildProcess() : _process(NULL), _process_id(0), _input_write(NULL), _output_read(NULL)
 {
 }
 
@@ -299,9 +306,11 @@ bool ChildProcess::start(const sys_string& executable, ChildProcessGroup& group,
 {
     // close-on-exec: the child gets only its stdin / stdout / stderr copies (dup2 clears the flag)
     int input[2], output[2];
-    if (pipe2(input, O_CLOEXEC) != 0)
+    // the input is a Unix socket pair, not a pipe: it carries the sockets handed over to the
+    // slave (SCM_RIGHTS, see ChildInput::send_socket); the slave sees its end like a pipe's
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, input) != 0)
     {
-        error_message = errno_text("pipe2", errno);
+        error_message = errno_text("socketpair", errno);
         return false;
     }
     if (pipe2(output, O_CLOEXEC) != 0)
@@ -335,6 +344,7 @@ bool ChildProcess::start(const sys_string& executable, ChildProcessGroup& group,
         return false;
     }
     _process = (void*)(intptr_t)pid;
+    _process_id = (uint32_t)pid;
     ChildGroupData* data = (ChildGroupData*)group._job;
     std::lock_guard<std::mutex> guard(data->lock);
     data->pids.push_back(pid);
@@ -394,7 +404,7 @@ std::unique_ptr<ChildInput> ChildProcess::take_input()
     {
         return std::unique_ptr<ChildInput>();
     }
-    std::unique_ptr<ChildInput> input(new ChildInput(_input_write));
+    std::unique_ptr<ChildInput> input(new ChildInput(_input_write, _process_id));
     _input_write = NULL;
     return input;
 }
@@ -660,6 +670,419 @@ SharedMapping::Result SharedMapping::open(const sys_string& name, bool writable)
     _owner = false;
     _name = name;
     return OK;
+}
+
+// --- TCP sockets -------------------------------------------------------------------------------
+
+static bool wait_fd(int fd, short events, unsigned ms_timeout)
+{
+    pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = events;
+    pfd.revents = 0;
+    while (true)
+    {
+        const int r = poll(&pfd, 1, ms_timeout == WAIT_INFINITE ? -1 : (int)ms_timeout);
+        if (r < 0 && errno == EINTR)
+        {
+            continue;
+        }
+        return r > 0;
+    }
+}
+
+Socket::Socket(int64_t native) : _native(native)
+{
+}
+
+Socket::~Socket()
+{
+    if (_native >= 0)
+    {
+        ::close((int)_native);
+    }
+}
+
+int64_t Socket::release()
+{
+    const int64_t native = _native;
+    _native = -1;
+    return native;
+}
+
+std::unique_ptr<Socket> Socket::listen_loopback(int& port, std::string& error_message)
+{
+    // close-on-exec: the slaves must not inherit our sockets
+    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+    if (fd < 0)
+    {
+        error_message = errno_text("socket", errno);
+        return nullptr;
+    }
+    std::unique_ptr<Socket> result(new Socket(fd));
+    sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(fd, (sockaddr*)&addr, sizeof(addr)) != 0)
+    {
+        error_message = errno_text("bind", errno);
+        return nullptr;
+    }
+    if (::listen(fd, SOMAXCONN) != 0)
+    {
+        error_message = errno_text("listen", errno);
+        return nullptr;
+    }
+    socklen_t len = sizeof(addr);
+    if (getsockname(fd, (sockaddr*)&addr, &len) != 0)
+    {
+        error_message = errno_text("getsockname", errno);
+        return nullptr;
+    }
+    port = ntohs(addr.sin_port);
+    return result;
+}
+
+std::unique_ptr<Socket> Socket::connect(const char* host, int port, unsigned ms_timeout, std::string& error_message)
+{
+    addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    addrinfo* list = NULL;
+    const std::string port_text = std::to_string(port);
+    const int gai = getaddrinfo(host, port_text.c_str(), &hints, &list);
+    if (gai != 0)
+    {
+        error_message = std::string("Unable to resolve ") + host + ": " + gai_strerror(gai);
+        return nullptr;
+    }
+    error_message = std::string("Unable to connect to ") + host + ":" + port_text;
+    std::unique_ptr<Socket> result;
+    for (addrinfo* ai = list; ai && !result; ai = ai->ai_next)
+    {
+        const int fd = socket(ai->ai_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, ai->ai_protocol);
+        if (fd < 0)
+        {
+            error_message += ": " + errno_text("socket", errno);
+            continue;
+        }
+        bool connected = ::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0;
+        if (!connected && errno == EINPROGRESS && wait_fd(fd, POLLOUT, ms_timeout))
+        {
+            int so_error = 0;
+            socklen_t len = sizeof(so_error);
+            connected = getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &len) == 0 && so_error == 0;
+            if (!connected)
+            {
+                error_message += ": " + errno_text("connect", so_error);
+            }
+        }
+        else if (!connected)
+        {
+            error_message += ": " + errno_text("connect", errno == EINPROGRESS ? ETIMEDOUT : errno);
+        }
+        if (!connected)
+        {
+            ::close(fd);
+            continue;
+        }
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+        result.reset(new Socket(fd));
+    }
+    freeaddrinfo(list);
+    if (result)
+    {
+        error_message.clear();
+    }
+    return result;
+}
+
+std::unique_ptr<Socket> Socket::accept(unsigned ms_timeout, std::string& error_message)
+{
+    if (!wait_fd((int)_native, POLLIN, ms_timeout))
+    {
+        return nullptr;
+    }
+    const int fd = accept4((int)_native, NULL, NULL, SOCK_CLOEXEC);
+    if (fd < 0)
+    {
+        error_message = errno_text("accept", errno);
+        return nullptr;
+    }
+    return std::unique_ptr<Socket>(new Socket(fd));
+}
+
+bool Socket::send_all(const void* data, size_t size, std::string& error_message)
+{
+    const char* p = (const char*)data;
+    while (size > 0)
+    {
+        // MSG_NOSIGNAL: a closed peer is an error here, not a SIGPIPE
+        const ssize_t n = send((int)_native, p, size, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR)
+        {
+            continue;
+        }
+        if (n <= 0)
+        {
+            error_message = errno_text("send", errno);
+            return false;
+        }
+        p += n;
+        size -= (size_t)n;
+    }
+    return true;
+}
+
+bool Socket::receive_all(void* data, size_t size, std::string& error_message)
+{
+    char* p = (char*)data;
+    while (size > 0)
+    {
+        const ssize_t n = recv((int)_native, p, size, 0);
+        if (n < 0 && errno == EINTR)
+        {
+            continue;
+        }
+        if (n == 0)
+        {
+            error_message = "the connection was closed";
+            return false;
+        }
+        if (n < 0)
+        {
+            error_message = errno_text("recv", errno);
+            return false;
+        }
+        p += n;
+        size -= (size_t)n;
+    }
+    return true;
+}
+
+bool Socket::wait_readable(unsigned ms_timeout)
+{
+    return wait_fd((int)_native, POLLIN, ms_timeout);
+}
+
+void Socket::shutdown()
+{
+    if (_native >= 0)
+    {
+        ::shutdown((int)_native, SHUT_RDWR);
+    }
+}
+
+void Socket::set_stream_options()
+{
+    const int fd = (int)_native;
+    int no_delay = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay));
+    int buffer_size = 4 * 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buffer_size, sizeof(buffer_size));
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buffer_size, sizeof(buffer_size));
+}
+
+static bool to_net_address(const sockaddr* sa, NetAddress& a)
+{
+    if (sa->sa_family == AF_INET)
+    {
+        a.family = 4;
+        memcpy(a.bytes, &((const sockaddr_in*)sa)->sin_addr, 4);
+        return true;
+    }
+    if (sa->sa_family == AF_INET6)
+    {
+        const uint8_t* b = (const uint8_t*)&((const sockaddr_in6*)sa)->sin6_addr;
+        static const uint8_t mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+        if (memcmp(b, mapped, 12) == 0)
+        {
+            a.family = 4;
+            memcpy(a.bytes, b + 12, 4);
+        }
+        else
+        {
+            a.family = 6;
+            memcpy(a.bytes, b, 16);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool parse_numeric_address(const char* text, NetAddress& address)
+{
+    addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_flags = AI_NUMERICHOST;
+    addrinfo* list = NULL;
+    if (getaddrinfo(text, NULL, &hints, &list) != 0 || !list)
+    {
+        return false;
+    }
+    const bool ok = to_net_address(list->ai_addr, address);
+    freeaddrinfo(list);
+    return ok;
+}
+
+std::unique_ptr<Socket> Socket::listen(const char* address, int port, std::string& error_message)
+{
+    addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    hints.ai_flags = AI_NUMERICHOST | AI_PASSIVE;
+    addrinfo* list = NULL;
+    const std::string port_text = std::to_string(port);
+    if (getaddrinfo(address, port_text.c_str(), &hints, &list) != 0 || !list)
+    {
+        error_message = std::string("Invalid listening address: ") + address;
+        return nullptr;
+    }
+    const int fd = socket(list->ai_family, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+    if (fd < 0)
+    {
+        freeaddrinfo(list);
+        error_message = errno_text("socket", errno);
+        return nullptr;
+    }
+    std::unique_ptr<Socket> result(new Socket(fd));
+    // a restarted agent can listen again at once (no TIME_WAIT wait)
+    int reuse = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    if (list->ai_family == AF_INET6)
+    {
+        int v6only = 0; // "::": IPv4 too
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+    }
+    const bool bound = bind(fd, list->ai_addr, list->ai_addrlen) == 0;
+    const int bind_error = errno;
+    freeaddrinfo(list);
+    if (!bound)
+    {
+        error_message = "Unable to listen on " + std::string(address) + ":" + port_text + ": " + errno_text("bind", bind_error);
+        return nullptr;
+    }
+    if (::listen(fd, SOMAXCONN) != 0)
+    {
+        error_message = errno_text("listen", errno);
+        return nullptr;
+    }
+    return result;
+}
+
+bool Socket::peer_address(NetAddress& address) const
+{
+    sockaddr_storage ss;
+    socklen_t len = sizeof(ss);
+    if (getpeername((int)_native, (sockaddr*)&ss, &len) != 0)
+    {
+        return false;
+    }
+    return to_net_address((const sockaddr*)&ss, address);
+}
+
+bool random_bytes(void* data, size_t size)
+{
+    const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+    {
+        return false;
+    }
+    uint8_t* p = (uint8_t*)data;
+    while (size > 0)
+    {
+        const ssize_t n = read(fd, p, size);
+        if (n < 0 && errno == EINTR)
+        {
+            continue;
+        }
+        if (n <= 0)
+        {
+            close(fd);
+            return false;
+        }
+        p += n;
+        size -= (size_t)n;
+    }
+    close(fd);
+    return true;
+}
+
+// the messages on a slave's stdin: u32 size of what follows (type + payload), u32 type, payload
+static const uint32_t INPUT_MESSAGE_SOCKET = 1; // no payload, the descriptor with SCM_RIGHTS
+
+bool ChildInput::send_socket(Socket& socket, std::string& error_message)
+{
+    uint32_t header[2] = { 4, INPUT_MESSAGE_SOCKET };
+    iovec iov;
+    iov.iov_base = header;
+    iov.iov_len = sizeof(header);
+    union
+    {
+        char buffer[CMSG_SPACE(sizeof(int))];
+        cmsghdr align;
+    } control;
+    memset(&control, 0, sizeof(control));
+    msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.buffer;
+    msg.msg_controllen = sizeof(control.buffer);
+    cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    const int fd = (int)socket.native();
+    memcpy(CMSG_DATA(cmsg), &fd, sizeof(int));
+    while (true)
+    {
+        const ssize_t n = sendmsg(handle_fd(_handle), &msg, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR)
+        {
+            continue;
+        }
+        if (n != (ssize_t)sizeof(header))
+        {
+            // a short write would only happen with a full buffer of a stuck slave
+            error_message = errno_text("sendmsg", n < 0 ? errno : EIO);
+            return false;
+        }
+        return true;
+    }
+}
+
+typedef int64_t (*MPP_SlaveTakeSocket_t)(unsigned ms_timeout);
+
+static MPP_SlaveTakeSocket_t slave_take_socket_function()
+{
+    // the slave executable exports it (linked with ENABLE_EXPORTS: -rdynamic)
+    return (MPP_SlaveTakeSocket_t)dlsym(RTLD_DEFAULT, "MPP_SlaveTakeSocket");
+}
+
+bool socket_handover_available()
+{
+    return slave_take_socket_function() != NULL;
+}
+
+std::unique_ptr<Socket> take_handed_over_socket(unsigned ms_timeout, bool& ended)
+{
+    MPP_SlaveTakeSocket_t take = slave_take_socket_function();
+    ended = take == NULL;
+    if (!take)
+    {
+        return nullptr;
+    }
+    const int64_t native = take(ms_timeout);
+    ended = native == -2;
+    return native < 0 ? nullptr : std::unique_ptr<Socket>(new Socket(native));
 }
 
 } // namespace platform

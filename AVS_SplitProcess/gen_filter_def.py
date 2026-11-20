@@ -36,6 +36,29 @@ def generate_output():
         p("i", "clip_index", optional=True, default_value=0),
         avs_name="MPP_SharedMemoryClient",
     )
+    # the network transport (MPP_TRANSPORT=tcp, see notes/NETWORK_PLAN.md): the server gets its
+    # connections handed over by the master / agent, the client connects to the agent
+    write_definition("NetServer",
+        p("c", "child", optional=False, has_field=False),
+        p("s", "instance_key", optional=False),
+        p("i", "port", optional=False),
+        p("c*", "aux_clips", optional=True, has_field=False),
+        p("i", "max_cache_frames", optional=True, default_value=1),
+        p("i", "cache_behind", optional=True, default_value=0),
+        p("b", "props", optional=True, default_value="true"),
+        p("b", "audio", optional=True, default_value="true"),
+        avs_name="MPP_NetServer",
+    )
+    write_definition("NetClient",
+        p("s", "instance_key", optional=False),
+        p("i", "port", optional=False),
+        p("s", "host", optional=False),
+        p("i", "agent_port", optional=False),
+        p("s", "session", optional=False),
+        p("s", "token", optional=False),
+        p("i", "clip_index", optional=True, default_value=0),
+        avs_name="MPP_NetClient",
+    )
 
 PARAM_TYPES_FULL = {
     "c": ("PClip", ".AsClip()"),

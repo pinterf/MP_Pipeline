@@ -287,6 +287,11 @@
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\AVS_SplitProcess\statement.cpp" />
+    <ClCompile Include="..\AVS_SplitProcess\agent.cpp" />
+    <ClCompile Include="..\AVS_SplitProcess\NetAuth.cpp" />
+    <ClCompile Include="..\AVS_SplitProcess\NetProtocol.cpp" />
+    <ClCompile Include="..\AVS_SplitProcess\RemoteConfig.cpp" />
+    <ClCompile Include="..\AVS_SplitProcess\slave_start.cpp" />
     <ClCompile Include="..\AVS_SplitProcess\platform_win32.cpp" />
     <ClCompile Include="..\AVS_SplitProcess\platform_win32_slave.cpp" />
     <ClCompile Include="..\AVS_SplitProcess\trace.cpp" />

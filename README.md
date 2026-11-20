@@ -9,6 +9,7 @@ Typical uses:
   work ahead of the frame requests.
 - Mixed bitness: a 32 bit filter in a 64 bit host, or the other way round ("### platform", Windows x86 / x64).
 - A different AviSynth version for a block ("### dll").
+- Another machine for a block ("### remote", in development: the first block only).
 
 Works with AviSynth+ and AviSynth 2.6 (classic). Platforms: Windows x86, x64 and ARM64, Linux x86-64.
 Current version: 2.1, see the change log below.
@@ -18,6 +19,7 @@ Current version: 2.1, see the change log below.
 - [Installation](#installation)
 - [Usage and statements](#usage-and-statements)
 - [Frame properties, pixel formats and audio](#frame-properties-pixel-formats-and-audio)
+- [Remote blocks (network)](#remote-blocks-network)
 - [Building](#building)
 - [Tests](#tests)
 - [Change log](#change-log)
@@ -69,6 +71,7 @@ handed over with "### export clip" and "### pass clip".
 | `### pass clip: a` | Passes a clip received from upstream on: it is available in the next block as well. |
 | `### platform: win32\|win64` | Runs the block in a slave of that bitness. Windows x86 / x64 only, ignored on ARM64 and Linux (a native slave). |
 | `### dll: path` | The avisynth.dll (libavisynth.so) the block runs with. |
+| `### remote: host[:port]` | Runs the block on another machine, through the agent running there (first block only, see below). |
 | `### inherit start ###` ... `### inherit end ###` | Copies the lines between them into all downstream blocks, e.g. LoadPlugin calls. |
 | `### frame props: on\|off` | Passes the frame properties downstream or not (default: on). |
 | `### audio: on\|off` | Passes the audio downstream or not (default: on). |
@@ -85,6 +88,61 @@ formats can be passed, including YA, 4:4:0, and 4:1:1 / 4:1:0 of interface V13. 
 too, in any sample type and channel count. The requirements and the limits are in the documentation
 script mentioned above; Documentation/MP_Pipeline_frameprops_demo.avs and
 MP_Pipeline_audio_demo.avs are examples.
+
+## Remote blocks (network)
+
+In development (after 2.1). `### remote: host[:port]` runs the first block on another machine: the
+agent there starts its slave, the frames, frame properties and audio come over TCP. The other blocks
+and the host stay on this machine. With `### branch` every branch process runs on that machine;
+`### platform` and `### dll` apply there.
+
+```
+MP_Pipeline("""
+### remote: render1
+LWLibavVideoSource("\\fileserver\video\movie.mkv")
+HeavyDenoise()
+### ###
+Sharpen(0.3)
+""")
+```
+
+On the other machine, start the agent (the slave executable of the plugin folder):
+
+```
+MP_Pipeline.dll.slave.exe --agent [--listen address:port] [--allow list] [--config file] [--max-sessions n]
+```
+
+Settings: MP_Pipeline_remote.ini next to the plugin (the master) and next to the slave executable
+(the agent); the command line overrides the agent's. MPP_REMOTE_TOKEN overrides the token.
+
+```
+[hosts]                      ; the master: names for ### remote
+render1 = 192.168.1.20:22055
+[security]
+token = <long random text, the same on every machine>
+[agent]                      ; the agent
+listen = 0.0.0.0:22055
+allow = 192.168.1.0/24       ; default: this machine only (127.0.0.1, ::1)
+max_sessions = 4
+```
+
+- One port (default 22055): open it on the agent's machine only, e.g.
+  `netsh advfirewall firewall add rule name="MP_Pipeline agent" dir=in action=allow protocol=TCP localport=22055 remoteip=192.168.1.0/24`.
+  The master opens every connection and needs no inbound rule.
+- The block's script runs on the agent's machine: its paths must be valid there. Use UNC paths
+  (`\\server\share\...`): an agent running elevated or as a service does not see the user's
+  mapped drives. Plugins: those of that machine (autoload, or LoadPlugin paths valid there).
+- Security: the agent runs any script its masters send, and a script can load any DLL. Run it on
+  a trusted network only, never reachable from the internet, as a normal user. Every connection is
+  authenticated with a challenge / response (HMAC-SHA256): the token never crosses the network;
+  the data is not encrypted.
+- When the master ends, crashes or goes silent for 10 s, the agent ends its slaves.
+- Frames are sent uncompressed: 1080p YV12 is about 35 fps on 1 GbE. Worth it for slow, heavy
+  blocks.
+- Not yet: a remote block after the first one (its upstream would have to serve it over the
+  network), several hosts for one block.
+- MPP_TRANSPORT=tcp (environment) runs every local hop over TCP on 127.0.0.1 too: a test of the
+  network code on one machine.
 
 ## Building
 
@@ -111,10 +169,23 @@ MP_Pipeline_audio_demo.avs are examples.
 - tests/Pipeline/run_tests.ps1: pipeline tests on Windows (AVSMeter based; the audio scenarios run with
   the avs_run test host, built by build_avs_run.bat).
 - tests/Pipeline/run_tests.sh: the same on Linux, with the avs_run test host (cmake -DMPP_BUILD_TESTS=ON).
+- Both start a test agent on 127.0.0.1 for the remote_*.avs scenarios; -Transport tcp (Windows) /
+  MPP_TRANSPORT=tcp (Linux) runs every scenario with the network transport.
 - tests/FrameProps: serializer unit test.
 See the comments in the files.
 
 ## Change log
+
+2.2 (in progress) pinterf
+* Network option: a script block on another machine ("### remote: host[:port]", first block only
+  for now), run by the agent there (MP_Pipeline.dll.slave.exe --agent, one port, default 22055).
+  Connections are authenticated (challenge / response, HMAC-SHA256, shared token in
+  MP_Pipeline_remote.ini or MPP_REMOTE_TOKEN); the agent has an address allow list (default: this
+  machine only) and ends a session's slaves when its master ends or goes silent.
+* Network transport: MPP_NetServer / MPP_NetClient. The agent hands each connection over to the
+  slave (Windows: WSADuplicateSocket, also on XP; Linux: SCM_RIGHTS through the slave's stdin,
+  now a Unix socket pair). MPP_TRANSPORT=tcp runs every local hop over TCP (tests).
+* Tests: remote_*.avs and audio_remote.avs with a test agent; run_tests.ps1 -Transport tcp.
 
 In short (2.0 and 2.1):
   - Audio is passed between the processes (2.1)

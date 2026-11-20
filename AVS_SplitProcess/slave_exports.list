@@ -1,0 +1,6 @@
+/* The only symbol the Linux slave executable exports (ld --dynamic-list): the plugin in the slave
+   finds it with dlsym. Exporting every symbol (-rdynamic) would let the AviSynth library loaded
+   later bind to the slave's own globals (e.g. AVS_linkage). */
+{
+    MPP_SlaveTakeSocket;
+};

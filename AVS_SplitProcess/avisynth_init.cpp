@@ -4,6 +4,8 @@
 #include "ThunkedInterleave.h"
 #include "SharedMemoryClient.h"
 #include "SharedMemoryServer.h"
+#include "NetClient.h"
+#include "NetServer.h"
 
 const AVS_Linkage* AVS_linkage = nullptr;
 
@@ -21,6 +23,8 @@ extern "C" MPP_EXPORT const char* __stdcall AvisynthPluginInit3(IScriptEnvironme
   Register_ThunkedInterleave(env);
   Register_SharedMemoryClient(env);
   Register_SharedMemoryServer(env);
+  Register_NetClient(env);
+  Register_NetServer(env);
 
   return "MP";
 }

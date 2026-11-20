@@ -5,12 +5,16 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mutex>
 #include <signal.h>
 #include <stdlib.h>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 
@@ -46,28 +50,164 @@ bool check_input(std::string& error_message)
     return true;
 }
 
-bool wait_for_end_of_input(std::string& error_message)
+// --- the master's messages on stdin (see ChildInput::send_socket) -------------------------------
+
+static const uint32_t INPUT_MESSAGE_SOCKET = 1; // no payload, the descriptor with SCM_RIGHTS
+
+static struct InputState
 {
-    char buffer[256];
-    while (true)
+    std::mutex lock;
+    std::condition_variable changed;
+    std::deque<int> sockets; // received, not taken yet
+    bool ended = false;      // the master closed stdin, or a read error
+    std::string error;       // the read error
+} input_state;
+
+// Reads exactly size bytes; descriptors that come with them (SCM_RIGHTS) are added to fds.
+// false: the end of the input (the master closed it) or an error (error set).
+static bool read_input(void* data, size_t size, std::deque<int>& fds, std::string& error)
+{
+    char* p = (char*)data;
+    while (size > 0)
     {
-        const ssize_t n = read(STDIN_FILENO, buffer, sizeof(buffer));
-        if (n > 0)
+        iovec iov;
+        iov.iov_base = p;
+        iov.iov_len = size;
+        union
         {
-            continue;
-        }
+            char buffer[CMSG_SPACE(sizeof(int) * 4)];
+            cmsghdr align;
+        } control;
+        msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.buffer;
+        msg.msg_controllen = sizeof(control.buffer);
+        const ssize_t n = recvmsg(STDIN_FILENO, &msg, MSG_CMSG_CLOEXEC);
         if (n < 0 && errno == EINTR)
         {
             continue;
         }
-        input_ended = true;
         if (n < 0)
         {
-            error_message = std::string("read failed: ") + strerror(errno);
+            // stdin is not a socket: not started by a 2.2+ master; read like a pipe
+            if (errno == ENOTSOCK)
+            {
+                const ssize_t r = read(STDIN_FILENO, p, size);
+                if (r > 0)
+                {
+                    p += r;
+                    size -= (size_t)r;
+                    continue;
+                }
+                if (r == 0)
+                {
+                    return false;
+                }
+            }
+            error = std::string("read failed: ") + strerror(errno);
             return false;
         }
-        return true; // the master closed its end: the normal way to end
+        if (n == 0)
+        {
+            return false;
+        }
+        for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg))
+        {
+            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS)
+            {
+                const size_t count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                for (size_t i = 0; i < count; i++)
+                {
+                    int fd;
+                    memcpy(&fd, CMSG_DATA(cmsg) + i * sizeof(int), sizeof(int));
+                    fds.push_back(fd);
+                }
+            }
+        }
+        p += n;
+        size -= (size_t)n;
     }
+    return true;
+}
+
+static void input_reader()
+{
+    std::string error;
+    std::deque<int> fds;
+    while (true)
+    {
+        uint32_t header[2]; // size of type + payload, type
+        if (!read_input(header, sizeof(header), fds, error))
+        {
+            break;
+        }
+        if (header[1] == INPUT_MESSAGE_SOCKET && header[0] == 4 && !fds.empty())
+        {
+            std::lock_guard<std::mutex> guard(input_state.lock);
+            input_state.sockets.push_back(fds.front());
+            fds.pop_front();
+            input_state.changed.notify_all();
+            continue;
+        }
+        error = "Unknown message from the master.";
+        break;
+    }
+    for (int fd : fds)
+    {
+        close(fd);
+    }
+    input_ended = true;
+    std::lock_guard<std::mutex> guard(input_state.lock);
+    input_state.ended = true;
+    input_state.error = error;
+    input_state.changed.notify_all();
+}
+
+bool start_input_reader(std::string& error_message)
+{
+    try
+    {
+        std::thread(input_reader).detach();
+    } catch (const std::exception& e) {
+        error_message = std::string("Unable to start the input reader: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+bool wait_for_end_of_input(std::string& error_message)
+{
+    std::unique_lock<std::mutex> guard(input_state.lock);
+    input_state.changed.wait(guard, [] { return input_state.ended; });
+    if (!input_state.error.empty())
+    {
+        error_message = input_state.error;
+        return false;
+    }
+    return true; // the master closed its end: the normal way to end
+}
+
+int64_t take_received_socket(unsigned ms_timeout)
+{
+    std::unique_lock<std::mutex> guard(input_state.lock);
+    auto ready = [] { return !input_state.sockets.empty() || input_state.ended; };
+    if (ms_timeout == WAIT_INFINITE)
+    {
+        input_state.changed.wait(guard, ready);
+    }
+    else
+    {
+        input_state.changed.wait_for(guard, std::chrono::milliseconds(ms_timeout), ready);
+    }
+    if (input_state.sockets.empty())
+    {
+        return input_state.ended ? -2 : -1;
+    }
+    const int fd = input_state.sockets.front();
+    input_state.sockets.pop_front();
+    return fd;
 }
 
 void* load_library(const char* name, std::string& error_message)

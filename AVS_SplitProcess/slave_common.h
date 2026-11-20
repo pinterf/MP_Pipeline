@@ -63,3 +63,8 @@ typedef struct _slave_create_params
 
 // starts a slave process for the script; slave_input: its stdin, the slave runs while it is kept
 void create_slave(IScriptEnvironment* env, slave_create_params* params, int* new_slave_port, std::unique_ptr<platform::ChildInput>& slave_input);
+
+// The same for a slave an agent starts (### remote): the final script (with the port function)
+// and the script name variables (UTF-8 "Name=value\n" lines), the new port.
+void prepare_remote_slave(IScriptEnvironment* env, slave_create_params* params, int* new_slave_port,
+    std::string& script, std::string& script_name_vars);

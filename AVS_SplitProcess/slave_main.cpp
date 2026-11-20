@@ -15,6 +15,7 @@
 #include <stdlib.h>
 
 #include "../AVS_SplitProcess/statement.h"
+#include "agent.h"
 
 typedef IScriptEnvironment* (__stdcall *CreateScriptEnvironment_t)(int);
 
@@ -66,6 +67,18 @@ static void set_script_name_vars(IScriptEnvironment* env)
     }
 }
 
+// The plugin in this process (MPP_NetServer) takes the sockets the master handed over to us
+// through this function (platform::take_handed_over_socket finds it in the executable).
+#ifdef _WIN32
+#define MPP_EXE_EXPORT __declspec(dllexport)
+#else
+#define MPP_EXE_EXPORT __attribute__((visibility("default")))
+#endif
+extern "C" MPP_EXE_EXPORT int64_t MPP_SlaveTakeSocket(unsigned ms_timeout)
+{
+    return platform::take_received_socket(ms_timeout);
+}
+
 #ifndef _DEBUG
 // the slave does not always exit (filters failing in their destructors): the last resort
 static void exit_on_timeout()
@@ -75,8 +88,14 @@ static void exit_on_timeout()
 }
 #endif
 
-int main()
+int main(int argc, char** argv)
 {
+    // the agent for remote masters (### remote), see agent.cpp
+    if (argc >= 2 && strcmp(argv[1], "--agent") == 0)
+    {
+        return agent_main(argc, argv);
+    }
+
     // the handshake and error messages for the master; filters' own output goes to stderr
     FILE* stdout_file = platform::take_over_stdout();
     if (!stdout_file)
@@ -102,6 +121,12 @@ int main()
     {
         fprintf(stdout_file, "%s\n", input_error.c_str());
         return 5;
+    }
+    // the master's messages (sockets for MPP_NetServer) may come while the script is evaluated
+    if (!platform::start_input_reader(input_error))
+    {
+        fprintf(stdout_file, "%s\n", input_error.c_str());
+        return 6;
     }
     const char* avisynth_module_name = platform::default_avisynth_library();
     scan_statement(script, DLL_STATEMENT_START DLL_STATEMENT_PARAM, NULL,

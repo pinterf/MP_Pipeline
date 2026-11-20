@@ -108,17 +108,26 @@ private:
     bool _kill_on_destroy;
 };
 
+class Socket;
+
 // The write end of a child's stdin. The slave runs while it is open; closing it (destroying
-// this object) tells the slave to exit.
+// this object) tells the slave to exit. It also carries messages to the slave: sockets handed
+// over to it (the network transport). Windows: a pipe, POSIX: a Unix socket pair.
 class ChildInput : private NonCopyableClassBase
 {
 public:
     ~ChildInput();
 
+    // Hands the socket over to the child (it gets its own copy, ours may be closed afterwards).
+    // Windows: WSADuplicateSocket and the protocol info through the pipe; POSIX: SCM_RIGHTS.
+    // Not thread safe: one sender at a time. false: error_message tells why.
+    bool send_socket(Socket& socket, std::string& error_message);
+
 private:
     friend class ChildProcess;
-    explicit ChildInput(void* handle) : _handle(handle) {}
+    ChildInput(void* handle, uint32_t process_id) : _handle(handle), _process_id(process_id) {}
     void* _handle;
+    uint32_t _process_id;
 };
 
 // A child process started with its stdin from a pipe and its stdout + stderr into another pipe.
@@ -146,6 +155,7 @@ public:
 
 private:
     void* _process;
+    uint32_t _process_id;
     void* _input_write;
     void* _output_read;
 };
@@ -159,9 +169,20 @@ FILE* take_over_stdout();
 // false and the reason when the process has no usable stdin (the master's pipe)
 bool check_input(std::string& error_message);
 
-// Reads stdin until the master closes it: the slave's work is done. false: a read error, with
-// the reason.
+// Starts the thread reading the messages of the master (or agent) on stdin: the sockets handed
+// over to this slave (see ChildInput::send_socket) wait in a queue for take_received_socket.
+// false: the thread could not be started.
+bool start_input_reader(std::string& error_message);
+
+// Waits until the master closes stdin: the slave's work is done. false: a read error, with the
+// reason.
 bool wait_for_end_of_input(std::string& error_message);
+
+// The next socket handed over to this process (a native socket: SOCKET / file descriptor), -1
+// after the timeout, -2 when no more can come (the input ended). The plugin in the slave process
+// reaches it through the exported function MPP_SlaveTakeSocket of the slave executable (see
+// take_handed_over_socket).
+int64_t take_received_socket(unsigned ms_timeout);
 
 // Loads a library (the AviSynth DLL) by name or path; it is never unloaded. NULL and the reason
 // on failure.
@@ -240,5 +261,98 @@ private:
     bool _owner;     // POSIX: the creator removes the name when closing
     sys_string _name;
 };
+
+// --- TCP sockets (the network transport) -------------------------------------------------------
+
+// An IPv4 or IPv6 address (an IPv4-mapped IPv6 address is stored as IPv4).
+struct NetAddress
+{
+    int family = 0;        // 4 or 6, 0: none
+    uint8_t bytes[16] = {}; // network order; IPv4: the first 4
+
+    std::string text() const
+    {
+        char s[64];
+        if (family == 4)
+        {
+            snprintf(s, sizeof(s), "%u.%u.%u.%u", bytes[0], bytes[1], bytes[2], bytes[3]);
+        }
+        else if (family == 6)
+        {
+            snprintf(s, sizeof(s), "%x:%x:%x:%x:%x:%x:%x:%x",
+                bytes[0] << 8 | bytes[1], bytes[2] << 8 | bytes[3], bytes[4] << 8 | bytes[5], bytes[6] << 8 | bytes[7],
+                bytes[8] << 8 | bytes[9], bytes[10] << 8 | bytes[11], bytes[12] << 8 | bytes[13], bytes[14] << 8 | bytes[15]);
+        }
+        else
+        {
+            snprintf(s, sizeof(s), "(none)");
+        }
+        return s;
+    }
+};
+
+// parses a numeric address ("192.168.1.0", "::1"); false when it is not one
+bool parse_numeric_address(const char* text, NetAddress& address);
+
+// cryptographically secure random bytes (Windows: CryptGenRandom, POSIX: /dev/urandom); false on
+// failure
+bool random_bytes(void* data, size_t size);
+
+// A connected or listening TCP socket. Windows: Winsock 2 with Windows XP compatible calls; the
+// sockets this process creates are not inherited by its child processes (the slaves), otherwise
+// a slave would keep a connection of another one open. Blocking I/O; the functions don't throw.
+class Socket : private NonCopyableClassBase
+{
+public:
+    // takes ownership of a native socket (SOCKET / file descriptor)
+    explicit Socket(int64_t native);
+    ~Socket();
+
+    // A listening socket on 127.0.0.1 with a free port (written to port). NULL on failure.
+    static std::unique_ptr<Socket> listen_loopback(int& port, std::string& error_message);
+
+    // A listening socket on a numeric address ("0.0.0.0", "::", "192.168.1.20") and port.
+    // NULL on failure.
+    static std::unique_ptr<Socket> listen(const char* address, int port, std::string& error_message);
+
+    // the address of the other end of a connected socket; false on failure
+    bool peer_address(NetAddress& address) const;
+
+    // Connects to host:port (a name or an address; IPv4 or IPv6). NULL on failure.
+    static std::unique_ptr<Socket> connect(const char* host, int port, unsigned ms_timeout, std::string& error_message);
+
+    // Waits for a connection on a listening socket: NULL on timeout or failure (error_message is
+    // set on failure only).
+    std::unique_ptr<Socket> accept(unsigned ms_timeout, std::string& error_message);
+
+    // Sends / receives exactly size bytes. false: the connection is closed or broken
+    // (error_message tells which).
+    bool send_all(const void* data, size_t size, std::string& error_message);
+    bool receive_all(void* data, size_t size, std::string& error_message);
+
+    // true when data (or the end of the connection) can be read within the timeout
+    bool wait_readable(unsigned ms_timeout);
+
+    // Ends both directions: a thread blocked in receive_all on it returns. The socket stays open.
+    void shutdown();
+
+    // no delay for small messages, larger buffers for frames
+    void set_stream_options();
+
+    int64_t native() const { return _native; }
+    // gives up the ownership: the caller closes it
+    int64_t release();
+
+private:
+    int64_t _native;
+};
+
+// The plugin in a slave process: the next socket the master (or agent) handed over to this
+// process (see take_received_socket), NULL after the timeout. ended is set when no more can come
+// (the master closed the slave's input, or the process is not a slave).
+std::unique_ptr<Socket> take_handed_over_socket(unsigned ms_timeout, bool& ended);
+
+// the process is a slave that can receive sockets (its executable has MPP_SlaveTakeSocket)
+bool socket_handover_available();
 
 } // namespace platform

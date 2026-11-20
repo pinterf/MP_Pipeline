@@ -2,14 +2,25 @@
 // Windows XP compatible: no Vista or newer API.
 
 #include "common.h"
+// Winsock 2 after Windows.h: WIN32_LEAN_AND_MEAN (common.h) keeps the old winsock.h out
+#include <winsock2.h>
 #include "platform.h"
 
 #include <fcntl.h>
 #include <io.h>
 #include <Psapi.h>
 #include <stdarg.h>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <sstream>
 #include <string.h>
+#include <thread>
+
+#ifdef _MSC_VER
+#pragma comment(lib, "ws2_32.lib")
+#endif
 
 namespace platform {
 
@@ -61,25 +72,128 @@ bool check_input(std::string& error_message)
     return true;
 }
 
-bool wait_for_end_of_input(std::string& error_message)
+// --- the master's messages on stdin (see ChildInput::send_socket) -------------------------------
+
+static const uint32_t INPUT_MESSAGE_SOCKET = 1; // payload: WSAPROTOCOL_INFOW
+
+static struct InputState
 {
-    HANDLE stdin_handle = GetStdHandle(STD_INPUT_HANDLE);
-    char buffer[256];
-    DWORD bytes_read = 0;
-    do
+    std::mutex lock;
+    std::condition_variable changed;
+    std::deque<SOCKET> sockets; // received, not taken yet
+    bool ended = false;         // the master closed stdin, or a read error
+    std::string error;          // the read error
+} input_state;
+
+// false: the end of the input (broken pipe: the master closed it) or an error (error set)
+static bool read_input(HANDLE stdin_handle, void* data, DWORD size, std::string& error)
+{
+    char* p = (char*)data;
+    while (size > 0)
     {
-        if (!ReadFile(stdin_handle, buffer, sizeof(buffer), &bytes_read, NULL))
+        DWORD bytes_read = 0;
+        if (!ReadFile(stdin_handle, p, size, &bytes_read, NULL))
         {
             const DWORD code = GetLastError();
-            if (code == ERROR_BROKEN_PIPE)
+            if (code != ERROR_BROKEN_PIPE)
             {
-                return true; // the master closed its end: the normal way to end
+                error = error_text("ReadFile", code);
             }
-            error_message = error_text("ReadFile", code);
             return false;
         }
-    } while (bytes_read > 0);
+        if (bytes_read == 0)
+        {
+            return false;
+        }
+        p += bytes_read;
+        size -= bytes_read;
+    }
     return true;
+}
+
+static void input_reader()
+{
+    HANDLE stdin_handle = GetStdHandle(STD_INPUT_HANDLE);
+    std::string error;
+    while (true)
+    {
+        uint32_t header[2]; // size of type + payload, type
+        if (!read_input(stdin_handle, header, sizeof(header), error))
+        {
+            break;
+        }
+        if (header[1] == INPUT_MESSAGE_SOCKET && header[0] == 4 + sizeof(WSAPROTOCOL_INFOW))
+        {
+            WSAPROTOCOL_INFOW info;
+            if (!read_input(stdin_handle, &info, sizeof(info), error))
+            {
+                break;
+            }
+            SOCKET s = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0, WSA_FLAG_OVERLAPPED);
+            if (s == INVALID_SOCKET)
+            {
+                // the connection is lost; its client sees the end of the connection
+                continue;
+            }
+            std::lock_guard<std::mutex> guard(input_state.lock);
+            input_state.sockets.push_back(s);
+            input_state.changed.notify_all();
+            continue;
+        }
+        error = "Unknown message from the master.";
+        break;
+    }
+    std::lock_guard<std::mutex> guard(input_state.lock);
+    input_state.ended = true;
+    input_state.error = error;
+    input_state.changed.notify_all();
+}
+
+bool start_input_reader(std::string& error_message)
+{
+    WSADATA data;
+    WSAStartup(MAKEWORD(2, 2), &data);
+    try
+    {
+        std::thread(input_reader).detach();
+    } catch (const std::exception& e) {
+        error_message = std::string("Unable to start the input reader: ") + e.what();
+        return false;
+    }
+    return true;
+}
+
+bool wait_for_end_of_input(std::string& error_message)
+{
+    std::unique_lock<std::mutex> guard(input_state.lock);
+    input_state.changed.wait(guard, [] { return input_state.ended; });
+    if (!input_state.error.empty())
+    {
+        error_message = input_state.error;
+        return false;
+    }
+    return true; // the master closed its end: the normal way to end
+}
+
+int64_t take_received_socket(unsigned ms_timeout)
+{
+    std::unique_lock<std::mutex> guard(input_state.lock);
+    auto ready = [] { return !input_state.sockets.empty() || input_state.ended; };
+    if (ms_timeout == WAIT_INFINITE)
+    {
+        input_state.changed.wait(guard, ready);
+    }
+    else
+    {
+        input_state.changed.wait_for(guard, std::chrono::milliseconds(ms_timeout), ready);
+    }
+    if (input_state.sockets.empty())
+    {
+        return input_state.ended ? -2 : -1;
+    }
+    const SOCKET s = input_state.sockets.front();
+    input_state.sockets.pop_front();
+    return (int64_t)s;
 }
 
 void* load_library(const char* name, std::string& error_message)

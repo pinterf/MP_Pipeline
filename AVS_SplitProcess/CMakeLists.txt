@@ -35,9 +35,9 @@ if(WIN32)
     set_target_properties(${PluginName} PROPERTIES IMPORT_PREFIX "")
   endif()
   target_sources(${PluginName} PRIVATE "lib.def")
-  target_link_libraries(${PluginName} PRIVATE rpcrt4)
+  target_link_libraries(${PluginName} PRIVATE rpcrt4 ws2_32 advapi32)
   set_target_properties(${SlaveName} PROPERTIES "OUTPUT_NAME" "${PluginName}.dll.slave")
-  target_link_libraries(${SlaveName} PRIVATE psapi rpcrt4)
+  target_link_libraries(${SlaveName} PRIVATE psapi rpcrt4 ws2_32 advapi32)
 
   # version resources
   enable_language(RC)
@@ -50,6 +50,9 @@ else()
   set_target_properties(${PluginName} PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
   set_target_properties(${SlaveName} PROPERTIES "OUTPUT_NAME"
     "${CMAKE_SHARED_LIBRARY_PREFIX}${PluginName}${CMAKE_SHARED_LIBRARY_SUFFIX}.slave")
+  # the plugin in the slave finds MPP_SlaveTakeSocket of the executable with dlsym: only that one
+  # is exported (not -rdynamic: the AviSynth library would bind to the slave's own globals)
+  target_link_options(${SlaveName} PRIVATE "LINKER:--dynamic-list=${CMAKE_CURRENT_SOURCE_DIR}/slave_exports.list")
   foreach(target ${PluginName} ${SlaveName})
     # shm_open is in librt before glibc 2.34
     target_link_libraries(${target} PRIVATE Threads::Threads ${CMAKE_DL_LIBS} rt)
