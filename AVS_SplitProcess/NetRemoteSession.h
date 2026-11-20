@@ -32,6 +32,12 @@ public:
     bool start_slave(int server_id, const std::string& platform, const std::string& script,
         const std::string& script_name_vars, std::string& error_message);
 
+    // Opens a data connection for a client on the agent's machine: the slave of the block with
+    // client_id (started now or later in this session) reads the clips of the server stream (a
+    // block on the master's machine), see NET_CONNECT_REVERSE. The caller hands it over to that
+    // server. null: error_message tells why.
+    std::unique_ptr<platform::Socket> open_reverse(int client_id, int stream, std::string& error_message);
+
     // normally: NET_END_SESSION (the slaves finish), otherwise just closed (the agent kills them)
     void end(bool normally);
 

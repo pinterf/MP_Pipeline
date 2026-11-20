@@ -3,4 +3,5 @@
    later bind to the slave's own globals (e.g. AVS_linkage). */
 {
     MPP_SlaveTakeSocket;
+    MPP_SlaveTakeStreamSocket;
 };

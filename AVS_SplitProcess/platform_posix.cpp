@@ -1016,14 +1016,22 @@ bool random_bytes(void* data, size_t size)
 }
 
 // the messages on a slave's stdin: u32 size of what follows (type + payload), u32 type, payload
-static const uint32_t INPUT_MESSAGE_SOCKET = 1; // no payload, the descriptor with SCM_RIGHTS
+static const uint32_t INPUT_MESSAGE_SOCKET = 1;        // no payload, the descriptor with SCM_RIGHTS
+static const uint32_t INPUT_MESSAGE_STREAM_SOCKET = 2; // payload: u32 stream; the descriptor
 
-bool ChildInput::send_socket(Socket& socket, std::string& error_message)
+bool ChildInput::send_socket(Socket& socket, std::string& error_message, uint32_t stream)
 {
-    uint32_t header[2] = { 4, INPUT_MESSAGE_SOCKET };
+    // the descriptor travels with the first byte of the message
+    uint32_t header[3] = { 4, INPUT_MESSAGE_SOCKET, stream };
+    if (stream != 0)
+    {
+        header[0] = 8;
+        header[1] = INPUT_MESSAGE_STREAM_SOCKET;
+    }
+    const size_t message_size = stream != 0 ? 12 : 8;
     iovec iov;
     iov.iov_base = header;
-    iov.iov_len = sizeof(header);
+    iov.iov_len = message_size;
     union
     {
         char buffer[CMSG_SPACE(sizeof(int))];
@@ -1049,7 +1057,7 @@ bool ChildInput::send_socket(Socket& socket, std::string& error_message)
         {
             continue;
         }
-        if (n != (ssize_t)sizeof(header))
+        if (n != (ssize_t)message_size)
         {
             // a short write would only happen with a full buffer of a stuck slave
             error_message = errno_text("sendmsg", n < 0 ? errno : EIO);
@@ -1060,11 +1068,17 @@ bool ChildInput::send_socket(Socket& socket, std::string& error_message)
 }
 
 typedef int64_t (*MPP_SlaveTakeSocket_t)(unsigned ms_timeout);
+typedef int64_t (*MPP_SlaveTakeStreamSocket_t)(uint32_t stream, unsigned ms_timeout);
 
+// the slave executable exports them (ld --dynamic-list, slave_exports.list)
 static MPP_SlaveTakeSocket_t slave_take_socket_function()
 {
-    // the slave executable exports it (linked with ENABLE_EXPORTS: -rdynamic)
     return (MPP_SlaveTakeSocket_t)dlsym(RTLD_DEFAULT, "MPP_SlaveTakeSocket");
+}
+
+static MPP_SlaveTakeStreamSocket_t slave_take_stream_socket_function()
+{
+    return (MPP_SlaveTakeStreamSocket_t)dlsym(RTLD_DEFAULT, "MPP_SlaveTakeStreamSocket");
 }
 
 bool socket_handover_available()
@@ -1072,15 +1086,25 @@ bool socket_handover_available()
     return slave_take_socket_function() != NULL;
 }
 
-std::unique_ptr<Socket> take_handed_over_socket(unsigned ms_timeout, bool& ended)
+std::unique_ptr<Socket> take_handed_over_socket(unsigned ms_timeout, bool& ended, uint32_t stream)
 {
-    MPP_SlaveTakeSocket_t take = slave_take_socket_function();
-    ended = take == NULL;
-    if (!take)
+    int64_t native = -2;
+    if (stream == 0)
     {
-        return nullptr;
+        MPP_SlaveTakeSocket_t take = slave_take_socket_function();
+        if (take)
+        {
+            native = take(ms_timeout);
+        }
     }
-    const int64_t native = take(ms_timeout);
+    else
+    {
+        MPP_SlaveTakeStreamSocket_t take = slave_take_stream_socket_function();
+        if (take)
+        {
+            native = take(stream, ms_timeout);
+        }
+    }
     ended = native == -2;
     return native < 0 ? nullptr : std::unique_ptr<Socket>(new Socket(native));
 }

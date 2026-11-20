@@ -76,7 +76,14 @@ static void set_script_name_vars(IScriptEnvironment* env)
 #endif
 extern "C" MPP_EXE_EXPORT int64_t MPP_SlaveTakeSocket(unsigned ms_timeout)
 {
-    return platform::take_received_socket(ms_timeout);
+    return platform::take_received_socket(0, ms_timeout);
+}
+
+// a connection for a client of this slave, opened by the upstream block's server (stream: its
+// server id), see platform::ChildInput::send_socket
+extern "C" MPP_EXE_EXPORT int64_t MPP_SlaveTakeStreamSocket(uint32_t stream, unsigned ms_timeout)
+{
+    return platform::take_received_socket(stream, ms_timeout);
 }
 
 #ifndef _DEBUG

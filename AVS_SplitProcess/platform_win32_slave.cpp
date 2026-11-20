@@ -10,6 +10,7 @@
 #include <io.h>
 #include <Psapi.h>
 #include <stdarg.h>
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -17,6 +18,7 @@
 #include <sstream>
 #include <string.h>
 #include <thread>
+#include <utility>
 
 #ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
@@ -74,13 +76,15 @@ bool check_input(std::string& error_message)
 
 // --- the master's messages on stdin (see ChildInput::send_socket) -------------------------------
 
-static const uint32_t INPUT_MESSAGE_SOCKET = 1; // payload: WSAPROTOCOL_INFOW
+static const uint32_t INPUT_MESSAGE_SOCKET = 1;        // payload: WSAPROTOCOL_INFOW
+static const uint32_t INPUT_MESSAGE_STREAM_SOCKET = 2; // payload: u32 stream, WSAPROTOCOL_INFOW
 
 static struct InputState
 {
     std::mutex lock;
     std::condition_variable changed;
-    std::deque<SOCKET> sockets; // received, not taken yet
+    // received, not taken yet: the stream (0: for the server) and the socket
+    std::deque<std::pair<uint32_t, SOCKET> > sockets;
     bool ended = false;         // the master closed stdin, or a read error
     std::string error;          // the read error
 } input_state;
@@ -122,8 +126,14 @@ static void input_reader()
         {
             break;
         }
-        if (header[1] == INPUT_MESSAGE_SOCKET && header[0] == 4 + sizeof(WSAPROTOCOL_INFOW))
+        uint32_t stream = 0;
+        if ((header[1] == INPUT_MESSAGE_SOCKET && header[0] == 4 + sizeof(WSAPROTOCOL_INFOW)) ||
+            (header[1] == INPUT_MESSAGE_STREAM_SOCKET && header[0] == 8 + sizeof(WSAPROTOCOL_INFOW)))
         {
+            if (header[1] == INPUT_MESSAGE_STREAM_SOCKET && !read_input(stdin_handle, &stream, 4, error))
+            {
+                break;
+            }
             WSAPROTOCOL_INFOW info;
             if (!read_input(stdin_handle, &info, sizeof(info), error))
             {
@@ -136,7 +146,7 @@ static void input_reader()
                 continue;
             }
             std::lock_guard<std::mutex> guard(input_state.lock);
-            input_state.sockets.push_back(s);
+            input_state.sockets.push_back(std::make_pair(stream, s));
             input_state.changed.notify_all();
             continue;
         }
@@ -175,10 +185,14 @@ bool wait_for_end_of_input(std::string& error_message)
     return true; // the master closed its end: the normal way to end
 }
 
-int64_t take_received_socket(unsigned ms_timeout)
+int64_t take_received_socket(uint32_t stream, unsigned ms_timeout)
 {
     std::unique_lock<std::mutex> guard(input_state.lock);
-    auto ready = [] { return !input_state.sockets.empty() || input_state.ended; };
+    auto find = [stream] {
+        return std::find_if(input_state.sockets.begin(), input_state.sockets.end(),
+            [stream](const std::pair<uint32_t, SOCKET>& s) { return s.first == stream; });
+    };
+    auto ready = [&] { return find() != input_state.sockets.end() || input_state.ended; };
     if (ms_timeout == WAIT_INFINITE)
     {
         input_state.changed.wait(guard, ready);
@@ -187,12 +201,13 @@ int64_t take_received_socket(unsigned ms_timeout)
     {
         input_state.changed.wait_for(guard, std::chrono::milliseconds(ms_timeout), ready);
     }
-    if (input_state.sockets.empty())
+    auto it = find();
+    if (it == input_state.sockets.end())
     {
         return input_state.ended ? -2 : -1;
     }
-    const SOCKET s = input_state.sockets.front();
-    input_state.sockets.pop_front();
+    const SOCKET s = it->second;
+    input_state.sockets.erase(it);
     return (int64_t)s;
 }
 

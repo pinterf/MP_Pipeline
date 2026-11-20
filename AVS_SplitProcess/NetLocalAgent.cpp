@@ -68,30 +68,40 @@ void NetLocalAgent::handle_connection(std::unique_ptr<platform::Socket> socket)
         net_send_error(*socket, 0, "this is not a remote agent");
         return;
     }
-    std::string session_id;
-    uint32_t server_id = 0, request_id = 0;
-    uint8_t mac[NET_DIGEST_SIZE], expected[NET_DIGEST_SIZE];
-    if (!net_agent_read_connect(*socket, session_id, server_id, mac, request_id, error))
+    NetConnectRequest request;
+    uint8_t expected[NET_DIGEST_SIZE];
+    if (!net_agent_read_connect(*socket, request, error))
     {
         return;
     }
-    net_data_mac(_token, nonce, session_id, server_id, expected);
-    if (session_id != NET_LOCAL_SESSION_ID || !equal_constant_time(mac, expected, NET_DIGEST_SIZE))
+    net_data_mac(_token, nonce, request.session_id, request.server_id, expected);
+    if (request.reverse || request.session_id != NET_LOCAL_SESSION_ID || !equal_constant_time(request.mac, expected, NET_DIGEST_SIZE))
     {
-        net_send_error(*socket, request_id, "connection refused (wrong session)");
+        net_send_error(*socket, request.request_id, "connection refused (wrong session)");
         return;
     }
+    std::string hand_over_error;
+    if (!hand_over((int)request.server_id, *socket, hand_over_error))
+    {
+        net_send_error(*socket, request.request_id, hand_over_error);
+    }
+}
+
+bool NetLocalAgent::hand_over(int server_id, platform::Socket& socket, std::string& error_message)
+{
     std::lock_guard<std::mutex> guard(_lock);
-    auto it = _slaves.find((int)server_id);
+    auto it = _slaves.find(server_id);
     if (it == _slaves.end())
     {
-        net_send_error(*socket, request_id, "no server for block " + std::to_string(server_id));
-        return;
+        error_message = "no server for block " + std::to_string(server_id);
+        return false;
     }
-    // the slave gets its own copy; ours is closed when leaving: from then on the connection
+    // the slave gets its own copy; ours is closed by the caller: from then on the connection
     // belongs to the client and the slave only
-    if (!it->second->send_socket(*socket, error))
+    if (!it->second->send_socket(socket, error_message))
     {
-        net_send_error(*socket, request_id, "unable to hand the connection over to the slave: " + error);
+        error_message = "unable to hand the connection over to the slave: " + error_message;
+        return false;
     }
+    return true;
 }

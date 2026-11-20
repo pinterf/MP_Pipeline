@@ -46,6 +46,14 @@ void log(const char* format, ...)
     fflush(stdout);
 }
 
+// a reverse connection waiting for its client's slave to start
+struct ParkedConnection
+{
+    int client_id;
+    uint32_t stream;
+    std::unique_ptr<platform::Socket> socket;
+};
+
 struct Session
 {
     std::string id;
@@ -54,6 +62,9 @@ struct Session
     std::unique_ptr<platform::ChildProcessGroup> group;
     std::mutex lock; // the slaves and their inputs (data connections are handed over concurrently)
     std::map<int, std::unique_ptr<platform::ChildInput> > slaves;
+    // the inputs of the running slaves by server id, also of those still starting
+    std::map<int, platform::ChildInput*> inputs;
+    std::vector<ParkedConnection> parked;
 };
 
 struct Agent
@@ -69,7 +80,7 @@ struct Agent
 
     void handle(std::unique_ptr<platform::Socket> socket, std::string peer);
     void handle_control(platform::Socket& socket, const uint8_t nonce[], const std::string& peer);
-    void handle_data(platform::Socket& socket, const uint8_t nonce[], const std::string& peer);
+    void handle_data(std::unique_ptr<platform::Socket>& socket, const uint8_t nonce[], const std::string& peer);
     void start_slave(Session& session, const NetMessage& request, platform::Socket& socket);
     void end_session(const std::shared_ptr<Session>& session, bool normally, const char* reason);
 };
@@ -114,7 +125,7 @@ void Agent::handle(std::unique_ptr<platform::Socket> socket, std::string peer)
     }
     else
     {
-        handle_data(*socket, nonce, peer);
+        handle_data(socket, nonce, peer);
     }
 }
 
@@ -238,8 +249,35 @@ void Agent::start_slave(Session& session, const NetMessage& request, platform::S
         script += "\nfunction MPP_Load() {\n LoadPlugin(\"" + platform::sys_to_ansi(plugin) + "\")\n }\n";
         const sys_string vars = platform::utf8_to_sys(script_name_vars);
         char error_msg[4096];
+        // the slave's clients of servers on the master's machine wait for their reverse
+        // connections while the script is evaluated: they go over as soon as the slave runs
+        auto on_input = [&session, server_id](platform::ChildInput* input) {
+            std::lock_guard<std::mutex> guard(session.lock);
+            if (!input)
+            {
+                session.inputs.erase(server_id);
+                return;
+            }
+            session.inputs[server_id] = input;
+            for (auto it = session.parked.begin(); it != session.parked.end(); )
+            {
+                if (it->client_id == server_id)
+                {
+                    std::string error;
+                    if (!input->send_socket(*it->socket, error, it->stream))
+                    {
+                        log("session %s: unable to hand a connection over to the slave: %s", session.id.c_str(), error.c_str());
+                    }
+                    it = session.parked.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        };
         std::unique_ptr<platform::ChildInput> input = start_slave_process(slave_exec, script.c_str(),
-            vars.empty() ? NULL : vars.c_str(), *session.group, error_msg, sizeof(error_msg));
+            vars.empty() ? NULL : vars.c_str(), *session.group, error_msg, sizeof(error_msg), on_input);
         if (input)
         {
             std::lock_guard<std::mutex> guard(session.lock);
@@ -269,18 +307,19 @@ void Agent::end_session(const std::shared_ptr<Session>& session, bool normally, 
     std::lock_guard<std::mutex> guard(session->lock);
     // closing their stdin tells the slaves to exit; a session that ended abnormally (the master
     // is gone) kills them
+    session->inputs.clear();
     session->slaves.clear();
+    session->parked.clear();
     session->group->set_kill_on_destroy(!normally);
     session->group.reset();
     log("session %s: %s%s", session->id.c_str(), reason, normally ? "" : ", slaves killed");
 }
 
-void Agent::handle_data(platform::Socket& socket, const uint8_t nonce[], const std::string& peer)
+void Agent::handle_data(std::unique_ptr<platform::Socket>& socket, const uint8_t nonce[], const std::string& peer)
 {
-    std::string session_id, error;
-    uint32_t server_id = 0, request_id = 0;
-    uint8_t mac[NET_DIGEST_SIZE];
-    if (!net_agent_read_connect(socket, session_id, server_id, mac, request_id, error))
+    std::string error;
+    NetConnectRequest request;
+    if (!net_agent_read_connect(*socket, request, error))
     {
         log("%s: data connection refused: %s", peer.c_str(), error.c_str());
         return;
@@ -288,7 +327,7 @@ void Agent::handle_data(platform::Socket& socket, const uint8_t nonce[], const s
     std::shared_ptr<Session> session;
     {
         std::lock_guard<std::mutex> guard(lock);
-        auto it = sessions.find(session_id);
+        auto it = sessions.find(request.session_id);
         if (it != sessions.end())
         {
             session = it->second;
@@ -297,24 +336,56 @@ void Agent::handle_data(platform::Socket& socket, const uint8_t nonce[], const s
     uint8_t expected[NET_DIGEST_SIZE];
     if (session)
     {
-        net_data_mac(session->token, nonce, session_id, server_id, expected);
+        if (request.reverse)
+        {
+            net_reverse_mac(session->token, nonce, request.session_id, request.server_id, request.stream, expected);
+        }
+        else
+        {
+            net_data_mac(session->token, nonce, request.session_id, request.server_id, expected);
+        }
     }
-    if (!session || !equal_constant_time(mac, expected, NET_DIGEST_SIZE))
+    if (!session || !equal_constant_time(request.mac, expected, NET_DIGEST_SIZE))
     {
         log("%s: data connection refused: unknown session or wrong session token", peer.c_str());
-        net_send_error(socket, request_id, "connection refused (unknown or ended session)");
+        net_send_error(*socket, request.request_id, "connection refused (unknown or ended session)");
+        return;
+    }
+    if (request.reverse)
+    {
+        // from the master: a server there for a client of this session's slave (started now or
+        // soon); the server speaks first, so the connection only has to reach the slave
+        if (request.stream == 0 || !net_send(*socket, NET_CONNECTED, request.request_id, NULL, 0, NULL, 0, error))
+        {
+            return;
+        }
+        std::lock_guard<std::mutex> guard(session->lock);
+        auto it = session->inputs.find((int)request.server_id);
+        if (it == session->inputs.end())
+        {
+            ParkedConnection parked;
+            parked.client_id = (int)request.server_id;
+            parked.stream = request.stream;
+            parked.socket = std::move(socket);
+            session->parked.push_back(std::move(parked));
+            return;
+        }
+        if (!it->second->send_socket(*socket, error, request.stream))
+        {
+            log("session %s: unable to hand a connection over to the slave: %s", session->id.c_str(), error.c_str());
+        }
         return;
     }
     std::lock_guard<std::mutex> guard(session->lock);
-    auto it = session->slaves.find((int)server_id);
-    if (it == session->slaves.end())
+    auto it = session->inputs.find((int)request.server_id);
+    if (it == session->inputs.end())
     {
-        net_send_error(socket, request_id, "no server for block " + std::to_string(server_id));
+        net_send_error(*socket, request.request_id, "no server for block " + std::to_string(request.server_id));
         return;
     }
-    if (!it->second->send_socket(socket, error))
+    if (!it->second->send_socket(*socket, error))
     {
-        net_send_error(socket, request_id, "unable to hand the connection over to the slave: " + error);
+        net_send_error(*socket, request.request_id, "unable to hand the connection over to the slave: " + error);
         return;
     }
 }

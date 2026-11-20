@@ -17,7 +17,8 @@ static std::mutex& startup_mutex()
 }
 
 std::unique_ptr<platform::ChildInput> start_slave_process(const sys_string& slave_exec, const char* script,
-    const SYSCHAR* script_name_vars, platform::ChildProcessGroup& group, char* error_msg, size_t error_msg_len)
+    const SYSCHAR* script_name_vars, platform::ChildProcessGroup& group, char* error_msg, size_t error_msg_len,
+    const std::function<void(platform::ChildInput*)>& on_input)
 {
     memset(error_msg, 0, error_msg_len);
     auto fail = [&](const char* message) {
@@ -42,6 +43,11 @@ std::unique_ptr<platform::ChildInput> start_slave_process(const sys_string& slav
     if (!slave.start(slave_exec, group, start_error))
     {
         return fail(start_error.c_str());
+    }
+    std::unique_ptr<platform::ChildInput> input = slave.take_input();
+    if (on_input)
+    {
+        on_input(input.get());
     }
 
     // Handshake: the slave prints SLAVE_OK_FLAG when its script is ready, or an error message
@@ -76,8 +82,13 @@ std::unique_ptr<platform::ChildInput> start_slave_process(const sys_string& slav
     }
     if (success)
     {
-        return slave.take_input();
+        return input;
     }
+    if (on_input)
+    {
+        on_input(nullptr);
+    }
+    input.reset();
 
     // The slave reports its script error as the last thing it prints; drop preceding noise
     const char* last_error = nullptr;

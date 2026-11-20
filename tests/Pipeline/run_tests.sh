@@ -13,8 +13,11 @@
 # usage: run_tests.sh <build dir> [scenario ...]
 #   <build dir>: the CMake build folder (its AVS_SplitProcess/ has libmp_pipeline.so, the slave and
 #                avs_run), or a folder with these files
-# remote_*.avs (and audio_remote) run a block through a test agent on this machine (the slave with
-# --agent on 127.0.0.1:22155), started and stopped here.
+# remote_*.avs (and audio_remote*) run blocks through two test agents on this machine (the slave
+# with --agent on 127.0.0.1:22155 and 22156), started and stopped here. MPP_TEST_REMOTE_HOST2=a:p
+# uses an agent started elsewhere as the second one (e.g. in another WSL distro: same network,
+# same paths after the same build steps); a MPP_REMOTE_TOKEN set by the caller is kept (that
+# agent needs the same).
 # environment: AVS_LIBRARY (default libavisynth.so), TIMEOUT_SEC (default 600),
 #   MPP_TRANSPORT=tcp: every hop over TCP on 127.0.0.1 (the network transport) instead of shared memory
 
@@ -45,19 +48,30 @@ fi
 log_dir="$here/out/linux"
 mkdir -p "$log_dir"
 
-# a test agent on this machine for the remote_* scenarios (### remote): the slave executable with
-# --agent, a random token for this run (the masters inherit MPP_REMOTE_TOKEN)
-agent_port=22155
-export MPP_REMOTE_TOKEN="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-"$plugin.slave" --agent --listen "127.0.0.1:$agent_port" > "$log_dir/agent.log" 2>&1 &
+# two test agents on this machine for the remote_* scenarios (### remote): the slave executable
+# with --agent, a random token for this run (the masters inherit MPP_REMOTE_TOKEN)
+export MPP_REMOTE_TOKEN="${MPP_REMOTE_TOKEN:-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
+"$plugin.slave" --agent --listen "127.0.0.1:22155" > "$log_dir/agent_22155.log" 2>&1 &
 agent_pid=$!
+agent2_pid=
+if [ -z "$MPP_TEST_REMOTE_HOST2" ]; then
+  "$plugin.slave" --agent --listen "127.0.0.1:22156" > "$log_dir/agent_22156.log" 2>&1 &
+  agent2_pid=$!
+fi
 sleep 0.5
 if kill -0 "$agent_pid" 2>/dev/null; then
-  remote_line="global REMOTE_HOST = \"127.0.0.1:$agent_port\""
+  remote_line="global REMOTE_HOST = \"127.0.0.1:22155\""
 else
   remote_line="# no test agent: the remote scenarios are skipped"
 fi
-stop_agent() { kill "$agent_pid" 2>/dev/null; wait "$agent_pid" 2>/dev/null; }
+if [ -n "$MPP_TEST_REMOTE_HOST2" ]; then
+  remote_line2="global REMOTE_HOST2 = \"$MPP_TEST_REMOTE_HOST2\""
+elif kill -0 "$agent2_pid" 2>/dev/null; then
+  remote_line2="global REMOTE_HOST2 = \"127.0.0.1:22156\""
+else
+  remote_line2="# no second test agent"
+fi
+stop_agent() { kill $agent_pid $agent2_pid 2>/dev/null; wait $agent_pid $agent2_pid 2>/dev/null; }
 trap stop_agent EXIT
 
 cat > "$here/_config.avsi" <<EOF
@@ -66,6 +80,7 @@ global MPP_DLL = "$plugin"
 global LOG_DIR = "$log_dir/"
 global OTHER_PLATFORM = "win32" # ignored on Linux: a native slave
 $remote_line
+$remote_line2
 EOF
 
 log_names() {

@@ -9,6 +9,7 @@
 
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -24,16 +25,28 @@ public:
 private:
     void create_pipeline(IScriptEnvironment* env);
 
-    void create_branch(char* script, char* next_script, int* slave_count, int block_number, NetRemoteSession* remote, IScriptEnvironment* env);
+    void create_branch(char* script, char* next_script, int* slave_count, int block_number,
+        const std::vector<NetRemoteSession*>& remote, bool net, IScriptEnvironment* env);
     void create_pipeline_finish(char* script, IScriptEnvironment* env);
 
-    // remote: the block runs on an agent's machine (### remote)
-    void prepare_slave(slave_create_params* params, bool remote, IScriptEnvironment* env);
+    // finds the blocks with ### remote (before any slave starts: a local block serves over TCP
+    // when a remote block may read its clips)
+    void scan_remote_blocks(IScriptEnvironment* env);
+    // whether the clips of the local block are read on another machine (or MPP_TRANSPORT=tcp):
+    // then it serves them over TCP
+    bool block_serves_network(int block_number, const char* script) const;
+    // the master's agent for its local slaves serving over TCP
+    void ensure_local_agent(IScriptEnvironment* env);
 
-    // the session of the block's "### remote" host (connected on first use), null: a local block
-    NetRemoteSession* remote_session_for_block(const char* script, int block_number, IScriptEnvironment* env);
-    // starts the slave of a block, locally or through the remote session; port: its server id
-    void start_block_slave(slave_create_params* params, NetRemoteSession* remote, int* port, IScriptEnvironment* env);
+    // remote: the block runs on an agent's machine (### remote); net: a local block serving over
+    // TCP
+    void prepare_slave(slave_create_params* params, bool remote, bool net, IScriptEnvironment* env);
+
+    // the sessions of the block's "### remote" hosts (connected on first use), empty: a local block
+    std::vector<NetRemoteSession*> remote_sessions_for_block(const char* script, int block_number, IScriptEnvironment* env);
+    // starts the slave of a block, locally or through the remote session; port: its server id;
+    // net: a local slave serving over TCP
+    void start_block_slave(slave_create_params* params, NetRemoteSession* remote, bool net, int* port, IScriptEnvironment* env);
 
     // the script call of the client reading the clips of the block served on port
     std::string client_call(int port) const;
@@ -47,6 +60,12 @@ private:
     // hands the connections over to the slaves; null: shared memory
     std::unique_ptr<NetLocalAgent> _agent;
     std::string _net_token;
+    bool _all_tcp; // MPP_TRANSPORT=tcp
+    // the local blocks serving over TCP (by server id): a remote slave reading them gets a
+    // connection the master opens (reverse, see NetRemoteSession::open_reverse)
+    std::set<int> _local_net_servers;
+    // ### remote per block (1-based; [0] unused)
+    std::vector<bool> _remote_blocks;
     // ### remote: the sessions per agent ("host:port"), and where the clients of the remote
     // blocks connect to (by server id)
     std::unique_ptr<IniFile> _remote_config;

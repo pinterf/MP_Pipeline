@@ -119,9 +119,11 @@ public:
     ~ChildInput();
 
     // Hands the socket over to the child (it gets its own copy, ours may be closed afterwards).
+    // stream 0: a client's connection for the child's server; otherwise a connection for the
+    // child's client of that stream (the upstream block's server id), opened by that server.
     // Windows: WSADuplicateSocket and the protocol info through the pipe; POSIX: SCM_RIGHTS.
     // Not thread safe: one sender at a time. false: error_message tells why.
-    bool send_socket(Socket& socket, std::string& error_message);
+    bool send_socket(Socket& socket, std::string& error_message, uint32_t stream = 0);
 
 private:
     friend class ChildProcess;
@@ -178,11 +180,12 @@ bool start_input_reader(std::string& error_message);
 // reason.
 bool wait_for_end_of_input(std::string& error_message);
 
-// The next socket handed over to this process (a native socket: SOCKET / file descriptor), -1
-// after the timeout, -2 when no more can come (the input ended). The plugin in the slave process
-// reaches it through the exported function MPP_SlaveTakeSocket of the slave executable (see
+// The next socket handed over to this process for the stream (0: the server's connections, see
+// ChildInput::send_socket), a native socket (SOCKET / file descriptor); -1 after the timeout, -2
+// when no more can come (the input ended). The plugin in the slave process reaches it through the
+// exported functions MPP_SlaveTakeSocket / MPP_SlaveTakeStreamSocket of the slave executable (see
 // take_handed_over_socket).
-int64_t take_received_socket(unsigned ms_timeout);
+int64_t take_received_socket(uint32_t stream, unsigned ms_timeout);
 
 // Loads a library (the AviSynth DLL) by name or path; it is never unloaded. NULL and the reason
 // on failure.
@@ -348,9 +351,9 @@ private:
 };
 
 // The plugin in a slave process: the next socket the master (or agent) handed over to this
-// process (see take_received_socket), NULL after the timeout. ended is set when no more can come
-// (the master closed the slave's input, or the process is not a slave).
-std::unique_ptr<Socket> take_handed_over_socket(unsigned ms_timeout, bool& ended);
+// process for the stream (see take_received_socket), NULL after the timeout. ended is set when no
+// more can come (the master closed the slave's input, or the process is not a slave).
+std::unique_ptr<Socket> take_handed_over_socket(unsigned ms_timeout, bool& ended, uint32_t stream = 0);
 
 // the process is a slave that can receive sockets (its executable has MPP_SlaveTakeSocket)
 bool socket_handover_available();

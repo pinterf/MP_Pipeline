@@ -41,6 +41,10 @@ enum NetRole : uint8_t
 //   control: client -> NET_AUTH; agent -> NET_SESSION (or NET_ERROR), then the control messages
 //   data: client -> NET_CONNECT; the agent hands the connection over to the slave, whose server
 //         sends NET_SERVER_HELLO (or the agent sends NET_ERROR)
+//   reverse data (a server on the master's machine serving a client on the agent's machine; the
+//         master opens it and hands it over to its local server): master -> NET_CONNECT_REVERSE;
+//         agent -> NET_CONNECTED (or NET_ERROR), then it hands the connection over to the client's
+//         slave (when it is started); the server sends NET_SERVER_HELLO
 enum NetMessageType : uint16_t
 {
     // client -> agent: u32 magic, u16 version, u8 byte order ('l'), u8 role (NetRole)
@@ -58,6 +62,12 @@ enum NetMessageType : uint16_t
     NET_AUTH = 6,
     // agent -> master: string session id, string session token, string agent description
     NET_SESSION = 7,
+    // master -> agent (data): string session id, u32 client server id (the slave of the client:
+    // the server id of its block), u32 stream (the server id of the upstream block),
+    // mac = HMAC-SHA256(session token, "MPPN reverse" nonce session id client id stream)
+    NET_CONNECT_REVERSE = 8,
+    // agent -> master: the reverse connection is accepted
+    NET_CONNECTED = 9,
 
     // master -> agent: u32 server id, string platform ("" or win32 / win64), string script (ANSI,
     // without the MPP_Load function: the agent adds it with its own plugin path), string script
@@ -201,12 +211,31 @@ void net_control_mac(const std::string& token, const uint8_t nonce[32], uint8_t 
 void net_data_mac(const std::string& session_token, const uint8_t nonce[32], const std::string& session_id,
     uint32_t server_id, uint8_t mac[32]);
 
-// Agent side of a data connection, after net_agent_hello: reads the NET_CONNECT (the caller
-// checks the mac with net_data_mac). false: the connection is to be closed.
-bool net_agent_read_connect(platform::Socket& socket, std::string& session_id, uint32_t& server_id,
-    uint8_t mac[32], uint32_t& request_id, std::string& error_message);
+void net_reverse_mac(const std::string& session_token, const uint8_t nonce[32], const std::string& session_id,
+    uint32_t client_id, uint32_t stream, uint8_t mac[32]);
+
+// a NET_CONNECT or NET_CONNECT_REVERSE request
+struct NetConnectRequest
+{
+    bool reverse = false;
+    std::string session_id;
+    uint32_t server_id = 0; // NET_CONNECT: the server's; reverse: the client's slave
+    uint32_t stream = 0;    // reverse: the upstream server id
+    uint8_t mac[32];
+    uint32_t request_id = 0;
+};
+
+// Agent side of a data connection, after net_agent_hello: reads the NET_CONNECT or
+// NET_CONNECT_REVERSE (the caller checks the mac with net_data_mac / net_reverse_mac). false: the
+// connection is to be closed.
+bool net_agent_read_connect(platform::Socket& socket, NetConnectRequest& request, std::string& error_message);
 
 // Client side of a data connection: hello, NET_CONNECT, then waits for the server's
 // NET_SERVER_HELLO (in message). false: error_message tells why.
 bool net_open_data_connection(platform::Socket& socket, const std::string& session_id, const std::string& session_token,
     uint32_t server_id, NetMessage& message, std::string& error_message);
+
+// Master side of a reverse data connection: hello, NET_CONNECT_REVERSE, waits for NET_CONNECTED.
+// Then the connection is for the local server of the stream. false: error_message tells why.
+bool net_open_reverse_connection(platform::Socket& socket, const std::string& session_id, const std::string& session_token,
+    uint32_t client_id, uint32_t stream, std::string& error_message);

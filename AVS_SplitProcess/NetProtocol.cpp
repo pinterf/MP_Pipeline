@@ -220,6 +220,51 @@ void net_data_mac(const std::string& session_token, const uint8_t nonce[32], con
     hmac_sha256(session_token.data(), session_token.size(), data.data(), data.size(), mac);
 }
 
+void net_reverse_mac(const std::string& session_token, const uint8_t nonce[32], const std::string& session_id,
+    uint32_t client_id, uint32_t stream, uint8_t mac[32])
+{
+    std::string data = "MPPN reverse";
+    data.append((const char*)nonce, NET_NONCE_SIZE);
+    data += session_id;
+    data.append((const char*)&client_id, 4);
+    data.append((const char*)&stream, 4);
+    hmac_sha256(session_token.data(), session_token.size(), data.data(), data.size(), mac);
+}
+
+bool net_open_reverse_connection(platform::Socket& socket, const std::string& session_id, const std::string& session_token,
+    uint32_t client_id, uint32_t stream, std::string& error_message)
+{
+    uint8_t nonce[NET_NONCE_SIZE];
+    if (!net_client_hello(socket, NET_ROLE_DATA, nonce, error_message))
+    {
+        return false;
+    }
+    uint8_t mac[NET_DIGEST_SIZE];
+    net_reverse_mac(session_token, nonce, session_id, client_id, stream, mac);
+    NetWriter w;
+    w.string(session_id);
+    w.u32(client_id);
+    w.u32(stream);
+    w.put(mac, sizeof(mac));
+    NetMessage message;
+    if (!net_send(socket, NET_CONNECT_REVERSE, 0, w, error_message) ||
+        !net_receive_timeout(socket, message, NET_HANDSHAKE_TIMEOUT_MS, error_message))
+    {
+        return false;
+    }
+    if (message.type == NET_ERROR)
+    {
+        error_message = error_text_of(message);
+        return false;
+    }
+    if (message.type != NET_CONNECTED)
+    {
+        error_message = "unexpected answer";
+        return false;
+    }
+    return true;
+}
+
 bool net_open_data_connection(platform::Socket& socket, const std::string& session_id, const std::string& session_token,
     uint32_t server_id, NetMessage& message, std::string& error_message)
 {
@@ -252,26 +297,30 @@ bool net_open_data_connection(platform::Socket& socket, const std::string& sessi
     return true;
 }
 
-bool net_agent_read_connect(platform::Socket& socket, std::string& session_id, uint32_t& server_id,
-    uint8_t mac[32], uint32_t& request_id, std::string& error_message)
+bool net_agent_read_connect(platform::Socket& socket, NetConnectRequest& result, std::string& error_message)
 {
     NetMessage request;
     if (!net_receive_timeout(socket, request, NET_HANDSHAKE_TIMEOUT_MS, error_message))
     {
         return false;
     }
-    request_id = request.request_id;
-    if (request.type != NET_CONNECT)
+    result.request_id = request.request_id;
+    if (request.type != NET_CONNECT && request.type != NET_CONNECT_REVERSE)
     {
         error_message = "unexpected request";
         return false;
     }
+    result.reverse = request.type == NET_CONNECT_REVERSE;
     try
     {
         NetReader r(request.payload.data(), request.payload.size());
-        session_id = r.string();
-        server_id = r.u32();
-        r.get(mac, NET_DIGEST_SIZE);
+        result.session_id = r.string();
+        result.server_id = r.u32();
+        if (result.reverse)
+        {
+            result.stream = r.u32();
+        }
+        r.get(result.mac, NET_DIGEST_SIZE);
     } catch (const std::runtime_error&) {
         error_message = "malformed connection request";
         return false;

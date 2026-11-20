@@ -941,9 +941,10 @@ bool random_bytes(void* data, size_t size)
 }
 
 // the messages on a slave's stdin: u32 size of what follows (type + payload), u32 type, payload
-static const uint32_t INPUT_MESSAGE_SOCKET = 1; // payload: WSAPROTOCOL_INFOW
+static const uint32_t INPUT_MESSAGE_SOCKET = 1;        // payload: WSAPROTOCOL_INFOW
+static const uint32_t INPUT_MESSAGE_STREAM_SOCKET = 2; // payload: u32 stream, WSAPROTOCOL_INFOW
 
-bool ChildInput::send_socket(Socket& socket, std::string& error_message)
+bool ChildInput::send_socket(Socket& socket, std::string& error_message, uint32_t stream)
 {
     WSAPROTOCOL_INFOW info;
     memset(&info, 0, sizeof(info));
@@ -953,13 +954,16 @@ bool ChildInput::send_socket(Socket& socket, std::string& error_message)
         return false;
     }
     // WSAPROTOCOL_INFOW has no pointers: the same layout for a slave of the other bitness
-    uint8_t message[8 + sizeof(info)];
-    const uint32_t size = 4 + (uint32_t)sizeof(info);
+    uint8_t message[12 + sizeof(info)];
+    const uint32_t extra = stream != 0 ? 4 : 0;
+    const uint32_t size = 4 + extra + (uint32_t)sizeof(info);
     memcpy(message, &size, 4);
-    memcpy(message + 4, &INPUT_MESSAGE_SOCKET, 4);
-    memcpy(message + 8, &info, sizeof(info));
+    memcpy(message + 4, stream != 0 ? &INPUT_MESSAGE_STREAM_SOCKET : &INPUT_MESSAGE_SOCKET, 4);
+    memcpy(message + 8, &stream, extra);
+    memcpy(message + 8 + extra, &info, sizeof(info));
+    const DWORD message_size = 8 + extra + (DWORD)sizeof(info);
     DWORD written = 0;
-    if (!WriteFile((HANDLE)_handle, message, (DWORD)sizeof(message), &written, NULL) || written != sizeof(message))
+    if (!WriteFile((HANDLE)_handle, message, message_size, &written, NULL) || written != message_size)
     {
         error_message = error_text("WriteFile", GetLastError());
         return false;
@@ -968,10 +972,16 @@ bool ChildInput::send_socket(Socket& socket, std::string& error_message)
 }
 
 typedef int64_t (*MPP_SlaveTakeSocket_t)(unsigned ms_timeout);
+typedef int64_t (*MPP_SlaveTakeStreamSocket_t)(uint32_t stream, unsigned ms_timeout);
 
 static MPP_SlaveTakeSocket_t slave_take_socket_function()
 {
     return (MPP_SlaveTakeSocket_t)GetProcAddress(GetModuleHandleW(NULL), "MPP_SlaveTakeSocket");
+}
+
+static MPP_SlaveTakeStreamSocket_t slave_take_stream_socket_function()
+{
+    return (MPP_SlaveTakeStreamSocket_t)GetProcAddress(GetModuleHandleW(NULL), "MPP_SlaveTakeStreamSocket");
 }
 
 bool socket_handover_available()
@@ -979,16 +989,26 @@ bool socket_handover_available()
     return slave_take_socket_function() != NULL;
 }
 
-std::unique_ptr<Socket> take_handed_over_socket(unsigned ms_timeout, bool& ended)
+std::unique_ptr<Socket> take_handed_over_socket(unsigned ms_timeout, bool& ended, uint32_t stream)
 {
     net_init();
-    MPP_SlaveTakeSocket_t take = slave_take_socket_function();
-    ended = take == NULL;
-    if (!take)
+    int64_t native = -2;
+    if (stream == 0)
     {
-        return nullptr;
+        MPP_SlaveTakeSocket_t take = slave_take_socket_function();
+        if (take)
+        {
+            native = take(ms_timeout);
+        }
     }
-    const int64_t native = take(ms_timeout);
+    else
+    {
+        MPP_SlaveTakeStreamSocket_t take = slave_take_stream_socket_function();
+        if (take)
+        {
+            native = take(stream, ms_timeout);
+        }
+    }
     ended = native == -2;
     return native < 0 ? nullptr : std::unique_ptr<Socket>(new Socket(native));
 }

@@ -7,6 +7,7 @@
 #include "TwoSidedLock.h"       // PeerLostError
 
 #include <algorithm>
+#include <map>
 #include <stdexcept>
 
 using namespace std;
@@ -26,52 +27,43 @@ AVSValue __cdecl Create_NetClient(AVSValue args, void* user_data, IScriptEnviron
     return AVSValue();
 }
 
-NetClient::NetClient(const NetClient_parameter_storage_t& o, IScriptEnvironment* env) :
-    NetClient_parameter_storage_t(o),
-    _props_caps(detect_frame_props_caps(env)),
-    _next_request_id(0),
-    _lost(false)
+// reads the NET_SERVER_HELLO in message into the connection; false: error tells why
+static bool read_server_hello(const NetMessage& message, NetClientConnection& connection, std::string& error)
 {
-    memset(&_vi, 0, sizeof(_vi));
-    std::string error;
-    _socket = platform::Socket::connect(_host, _agent_port, 10000, error);
-    if (!_socket)
-    {
-        env->ThrowError("MPP_NetClient: %s", error.c_str());
-    }
-    _socket->set_stream_options();
-
-    // the agent checks the request and hands the connection over to the block's server, which
-    // answers with NET_SERVER_HELLO
-    if (!net_open_data_connection(*_socket, _session, _token, (uint32_t)_port, _reply, error))
-    {
-        env->ThrowError("MPP_NetClient: connection to %s:%d (block server %d): %s", _host, _agent_port, _port, error.c_str());
-    }
     try
     {
-        NetReader r(_reply.payload.data(), _reply.payload.size());
+        NetReader r(message.payload.data(), message.payload.size());
         const uint16_t version = r.u16();
         if (version != NET_PROTOCOL_VERSION)
         {
-            env->ThrowError("MPP_NetClient: the server has protocol version %d, this client %d (use the same MP_Pipeline version).",
-                (int)version, (int)NET_PROTOCOL_VERSION);
+            error = "the server has protocol version " + std::to_string(version) + ", this client " +
+                std::to_string(NET_PROTOCOL_VERSION) + " (use the same MP_Pipeline version).";
+            return false;
         }
         const uint32_t clip_count = r.u32();
-        if (_clip_index < 0 || (uint32_t)_clip_index >= clip_count)
-        {
-            env->ThrowError("MPP_NetClient: the server has %u clips, clip_index %d is invalid.", clip_count, _clip_index);
-        }
+        connection.clips.clear();
         for (uint32_t i = 0; i < clip_count; i++)
         {
-            const VideoInfo vi = net_read_video_info(r);
-            if ((int)i == _clip_index)
-            {
-                _vi = vi;
-            }
+            connection.clips.push_back(net_read_video_info(r));
         }
     } catch (const std::runtime_error& e) {
-        env->ThrowError("MPP_NetClient: %s", e.what());
+        error = e.what();
+        return false;
     }
+    return true;
+}
+
+NetClient::NetClient(const NetClient_parameter_storage_t& o, IScriptEnvironment* env) :
+    NetClient_parameter_storage_t(o),
+    _props_caps(detect_frame_props_caps(env))
+{
+    memset(&_vi, 0, sizeof(_vi));
+    _connection = strcmp(_session, NET_REVERSE_SESSION_ID) == 0 ? take_reverse_connection(env) : connect(env);
+    if (_clip_index < 0 || (size_t)_clip_index >= _connection->clips.size())
+    {
+        env->ThrowError("MPP_NetClient: the server has %u clips, clip_index %d is invalid.", (unsigned)_connection->clips.size(), _clip_index);
+    }
+    _vi = _connection->clips[_clip_index];
     if (is_v13_pixel_type(_vi.pixel_type))
     {
         bool supported = true;
@@ -89,14 +81,74 @@ NetClient::NetClient(const NetClient_parameter_storage_t& o, IScriptEnvironment*
     }
 }
 
+std::shared_ptr<NetClientConnection> NetClient::connect(IScriptEnvironment* env)
+{
+    std::shared_ptr<NetClientConnection> connection = std::make_shared<NetClientConnection>();
+    std::string error;
+    connection->socket = platform::Socket::connect(_host, _agent_port, 10000, error);
+    if (!connection->socket)
+    {
+        env->ThrowError("MPP_NetClient: %s", error.c_str());
+    }
+    connection->socket->set_stream_options();
+
+    // the agent checks the request and hands the connection over to the block's server, which
+    // answers with NET_SERVER_HELLO
+    if (!net_open_data_connection(*connection->socket, _session, _token, (uint32_t)_port, connection->reply, error) ||
+        !read_server_hello(connection->reply, *connection, error))
+    {
+        env->ThrowError("MPP_NetClient: connection to %s:%d (block server %d): %s", _host, _agent_port, _port, error.c_str());
+    }
+    return connection;
+}
+
+std::shared_ptr<NetClientConnection> NetClient::take_reverse_connection(IScriptEnvironment* env)
+{
+    // one connection per upstream server in the process: the master opens one for each slave
+    // of a block on this machine that may read the server's clips
+    static std::mutex lock;
+    static std::map<int, std::shared_ptr<NetClientConnection> > connections;
+    std::lock_guard<std::mutex> guard(lock);
+    auto it = connections.find(_port);
+    if (it != connections.end())
+    {
+        return it->second;
+    }
+    bool ended = false;
+    std::unique_ptr<platform::Socket> socket = platform::take_handed_over_socket(NET_CONNECT_TIMEOUT_MS, ended, (uint32_t)_port);
+    if (!socket)
+    {
+        env->ThrowError("MPP_NetClient: the connection to block server %d on the master's machine did not arrive (%s).", _port,
+            ended ? "the slave's input ended" : "timeout");
+    }
+    socket->set_stream_options();
+    std::shared_ptr<NetClientConnection> connection = std::make_shared<NetClientConnection>();
+    connection->socket = std::move(socket);
+    std::string error;
+    // the server speaks first
+    bool ok = net_receive_timeout(*connection->socket, connection->reply, NET_CONNECT_TIMEOUT_MS, error);
+    if (ok && connection->reply.type != NET_SERVER_HELLO)
+    {
+        error = "unexpected answer";
+        ok = false;
+    }
+    if (!ok || !read_server_hello(connection->reply, *connection, error))
+    {
+        env->ThrowError("MPP_NetClient: connection to block server %d on the master's machine: %s", _port, error.c_str());
+    }
+    connections[_port] = connection;
+    return connection;
+}
+
 NetClient::~NetClient()
 {
 }
 
 bool NetClient::exchange(uint16_t type, const NetWriter& request, NetMessage& reply, std::string& error)
 {
-    const uint32_t id = ++_next_request_id;
-    if (!net_send(*_socket, type, id, request, error) || !net_receive(*_socket, reply, error))
+    platform::Socket& socket = *_connection->socket;
+    const uint32_t id = ++_connection->next_request_id;
+    if (!net_send(socket, type, id, request, error) || !net_receive(socket, reply, error))
     {
         return false;
     }
@@ -110,7 +162,7 @@ bool NetClient::exchange(uint16_t type, const NetWriter& request, NetMessage& re
 
 void NetClient::throw_lost(IScriptEnvironment* env)
 {
-    env->ThrowError("MPP_NetClient: %s (%s)", PeerLostError().what(), _lost_error.c_str());
+    env->ThrowError("MPP_NetClient: %s (%s)", PeerLostError().what(), _connection->lost_error.c_str());
 }
 
 void NetClient::throw_reply_error(const NetMessage& reply, IScriptEnvironment* env)
@@ -130,8 +182,9 @@ void NetClient::throw_reply_error(const NetMessage& reply, IScriptEnvironment* e
 
 PVideoFrame NetClient::GetFrame(int n, IScriptEnvironment* env)
 {
-    std::lock_guard<std::mutex> guard(_lock);
-    if (_lost)
+    NetClientConnection& c = *_connection;
+    std::lock_guard<std::mutex> guard(c.lock);
+    if (c.lost)
     {
         throw_lost(env);
     }
@@ -139,22 +192,22 @@ PVideoFrame NetClient::GetFrame(int n, IScriptEnvironment* env)
     w.u32((uint32_t)_clip_index);
     w.i32(n);
     std::string error;
-    if (!exchange(NET_GET_FRAME, w, _reply, error))
+    if (!exchange(NET_GET_FRAME, w, c.reply, error))
     {
-        _lost_error = error;
-        _lost = true;
+        c.lost_error = error;
+        c.lost = true;
         throw_lost(env);
     }
-    if (_reply.type != NET_FRAME)
+    if (c.reply.type != NET_FRAME)
     {
-        throw_reply_error(_reply, env);
+        throw_reply_error(c.reply, env);
     }
 
     PVideoFrame frame = SafeNewVideoFrame(env, _vi);
     std::string props_error;
     try
     {
-        NetReader r(_reply.payload.data(), _reply.payload.size());
+        NetReader r(c.reply.payload.data(), c.reply.payload.size());
         r.u32(); // clip index
         r.i32(); // frame number
         if (r.u8() != 0)
@@ -219,8 +272,9 @@ PVideoFrame NetClient::GetFrame(int n, IScriptEnvironment* env)
 
 bool NetClient::GetParity(int n)
 {
-    std::lock_guard<std::mutex> guard(_lock);
-    if (_lost)
+    NetClientConnection& c = *_connection;
+    std::lock_guard<std::mutex> guard(c.lock);
+    if (c.lost)
     {
         return false;
     }
@@ -228,13 +282,13 @@ bool NetClient::GetParity(int n)
     w.u32((uint32_t)_clip_index);
     w.i32(n);
     std::string error;
-    if (!exchange(NET_GET_PARITY, w, _reply, error))
+    if (!exchange(NET_GET_PARITY, w, c.reply, error))
     {
-        _lost_error = error;
-        _lost = true;
+        c.lost_error = error;
+        c.lost = true;
         return false;
     }
-    return _reply.type == NET_PARITY && _reply.payload.size() == 1 && _reply.payload[0] != 0;
+    return c.reply.type == NET_PARITY && c.reply.payload.size() == 1 && c.reply.payload[0] != 0;
 }
 
 void NetClient::GetAudio(void* buf, int64_t start, int64_t count, IScriptEnvironment* env)
@@ -243,8 +297,9 @@ void NetClient::GetAudio(void* buf, int64_t start, int64_t count, IScriptEnviron
     {
         return;
     }
-    std::lock_guard<std::mutex> guard(_lock);
-    if (_lost)
+    NetClientConnection& c = *_connection;
+    std::lock_guard<std::mutex> guard(c.lock);
+    if (c.lost)
     {
         throw_lost(env);
     }
@@ -258,22 +313,22 @@ void NetClient::GetAudio(void* buf, int64_t start, int64_t count, IScriptEnviron
         w.i64(start + done);
         w.i64(n);
         std::string error;
-        if (!exchange(NET_GET_AUDIO, w, _reply, error))
+        if (!exchange(NET_GET_AUDIO, w, c.reply, error))
         {
-            _lost_error = error;
-            _lost = true;
+            c.lost_error = error;
+            c.lost = true;
             throw_lost(env);
         }
-        if (_reply.type != NET_AUDIO)
+        if (c.reply.type != NET_AUDIO)
         {
-            throw_reply_error(_reply, env);
+            throw_reply_error(c.reply, env);
         }
         const size_t bytes = (size_t)_vi.BytesFromAudioSamples(n);
-        if (_reply.payload.size() != bytes)
+        if (c.reply.payload.size() != bytes)
         {
             env->ThrowError("MPP_NetClient: Malformed network message.");
         }
-        memcpy(dst + _vi.BytesFromAudioSamples(done), _reply.payload.data(), bytes);
+        memcpy(dst + _vi.BytesFromAudioSamples(done), c.reply.payload.data(), bytes);
         done += n;
     }
 }

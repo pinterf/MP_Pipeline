@@ -9,7 +9,7 @@ Typical uses:
   work ahead of the frame requests.
 - Mixed bitness: a 32 bit filter in a 64 bit host, or the other way round ("### platform", Windows x86 / x64).
 - A different AviSynth version for a block ("### dll").
-- Another machine for a block ("### remote", in development: the first block only).
+- Another machine for a block, or for the processes of a branch ("### remote", in development).
 
 Works with AviSynth+ and AviSynth 2.6 (classic). Platforms: Windows x86, x64 and ARM64, Linux x86-64.
 Current version: 2.1, see the change log below.
@@ -71,7 +71,7 @@ handed over with "### export clip" and "### pass clip".
 | `### pass clip: a` | Passes a clip received from upstream on: it is available in the next block as well. |
 | `### platform: win32\|win64` | Runs the block in a slave of that bitness. Windows x86 / x64 only, ignored on ARM64 and Linux (a native slave). |
 | `### dll: path` | The avisynth.dll (libavisynth.so) the block runs with. |
-| `### remote: host[:port]` | Runs the block on another machine, through the agent running there (first block only, see below). |
+| `### remote: host[:port][, host...]` | Runs the block on another machine, through the agent running there; several hosts: the processes of a branch block on them in turn (see below). |
 | `### inherit start ###` ... `### inherit end ###` | Copies the lines between them into all downstream blocks, e.g. LoadPlugin calls. |
 | `### frame props: on\|off` | Passes the frame properties downstream or not (default: on). |
 | `### audio: on\|off` | Passes the audio downstream or not (default: on). |
@@ -91,10 +91,11 @@ MP_Pipeline_audio_demo.avs are examples.
 
 ## Remote blocks (network)
 
-In development (after 2.1). `### remote: host[:port]` runs the first block on another machine: the
-agent there starts its slave, the frames, frame properties and audio come over TCP. The other blocks
-and the host stay on this machine. With `### branch` every branch process runs on that machine;
-`### platform` and `### dll` apply there.
+In development (after 2.1). `### remote: host[:port]` runs a block on another machine: the agent
+there starts its slave, the frames, frame properties and audio come over TCP. Any block can be
+remote except the last one (it runs in the host application). With `### branch` every branch
+process runs on that machine; with several hosts (`### remote: render1, render2`) the branch
+processes run on them in turn. `### platform` and `### dll` apply there.
 
 ```
 MP_Pipeline("""
@@ -138,8 +139,17 @@ max_sessions = 4
 - When the master ends, crashes or goes silent for 10 s, the agent ends its slaves.
 - Frames are sent uncompressed: 1080p YV12 is about 35 fps on 1 GbE. Worth it for slow, heavy
   blocks.
-- Not yet: a remote block after the first one (its upstream would have to serve it over the
-  network), several hosts for one block.
+- How the blocks connect (the master never listens, only the agents do):
+  - remote block -> a block on this machine: the reading process connects to the agent;
+  - a block on this machine -> remote block: the master connects to the agent and hands the
+    connection over to the local block. A local block whose clips a remote block reads (the next
+    block, or an exported clip passed on) serves all its readers over TCP, the local ones on
+    127.0.0.1;
+  - remote block -> remote block on another machine: that machine connects to the first one's
+    agent. So the first agent has to allow it (`allow`), and the host given in `### remote` must
+    be reachable from there too (not 127.0.0.1). The same machine: it connects to its own agent.
+- The clips of a local block cross the network once per remote process reading them; a branch
+  block over several hosts gets all its input over the network.
 - MPP_TRANSPORT=tcp (environment) runs every local hop over TCP on 127.0.0.1 too: a test of the
   network code on one machine.
 
@@ -183,7 +193,7 @@ sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address
 
 Security suites that also control outgoing connections may ask on the master's machine. There
 the connections are opened by the host application (VirtualDub2, AvsPmod, ffmpeg, an encoder), and
-by MP_Pipeline.dll.slave.exe when the block after the remote one is not the last one.
+by MP_Pipeline.dll.slave.exe for the blocks running in slaves on this machine.
 
 ### Antivirus and SmartScreen
 
@@ -259,23 +269,25 @@ audio) are TCPDeliver's. `### remote` uses no code of it.
 - tests/Pipeline/run_tests.ps1: pipeline tests on Windows (AVSMeter based; the audio scenarios run with
   the avs_run test host, built by build_avs_run.bat).
 - tests/Pipeline/run_tests.sh: the same on Linux, with the avs_run test host (cmake -DMPP_BUILD_TESTS=ON).
-- Both start a test agent on 127.0.0.1 for the remote_*.avs scenarios; -Transport tcp (Windows) /
-  MPP_TRANSPORT=tcp (Linux) runs every scenario with the network transport.
+- Both start two test agents on 127.0.0.1 for the remote_*.avs scenarios; -Transport tcp
+  (Windows) / MPP_TRANSPORT=tcp (Linux) runs every scenario with the network transport.
 - tests/FrameProps: serializer unit test.
 See the comments in the files.
 
 ## Change log
 
 2.2 (in progress) pinterf
-* Network option: a script block on another machine ("### remote: host[:port]", first block only
-  for now), run by the agent there (MP_Pipeline.dll.slave.exe --agent, one port, default 22055).
+* Network option: a script block on another machine ("### remote: host[:port]", any block but the
+  last), run by the agent there (MP_Pipeline.dll.slave.exe --agent, one port, default 22055); a
+  branch block over several hosts ("### remote: host1, host2"). The master never listens: it opens
+  the connections to the agents also for the remote blocks reading local ones.
   Connections are authenticated (challenge / response, HMAC-SHA256, shared token in
   MP_Pipeline_remote.ini or MPP_REMOTE_TOKEN); the agent has an address allow list (default: this
   machine only) and ends a session's slaves when its master ends or goes silent.
 * Network transport: MPP_NetServer / MPP_NetClient. The agent hands each connection over to the
   slave (Windows: WSADuplicateSocket, also on XP; Linux: SCM_RIGHTS through the slave's stdin,
   now a Unix socket pair). MPP_TRANSPORT=tcp runs every local hop over TCP (tests).
-* Tests: remote_*.avs and audio_remote.avs with a test agent; run_tests.ps1 -Transport tcp.
+* Tests: remote_*.avs and audio_remote*.avs with two test agents; run_tests.ps1 -Transport tcp.
 
 In short (2.0 and 2.1):
   - Audio is passed between the processes (2.1)

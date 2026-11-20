@@ -134,6 +134,21 @@ bool NetRemoteSession::start_slave(int server_id, const std::string& platform, c
     }
 }
 
+std::unique_ptr<platform::Socket> NetRemoteSession::open_reverse(int client_id, int stream, std::string& error_message)
+{
+    std::unique_ptr<platform::Socket> socket = platform::Socket::connect(_host.c_str(), _port, 10000, error_message);
+    if (!socket)
+    {
+        return nullptr;
+    }
+    socket->set_stream_options();
+    if (!net_open_reverse_connection(*socket, _session_id, _session_token, (uint32_t)client_id, (uint32_t)stream, error_message))
+    {
+        return nullptr;
+    }
+    return socket;
+}
+
 void NetRemoteSession::end(bool normally)
 {
     {

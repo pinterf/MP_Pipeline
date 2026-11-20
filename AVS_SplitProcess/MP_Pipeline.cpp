@@ -16,6 +16,7 @@
 
 #include "platform.h"
 #include "SharedMemoryCommon.h"
+#include "NetClient.h"
 #include "NetProtocol.h"
 
 #define BRANCH_STATEMENT_START "^\\s*### branch:"
@@ -65,7 +66,8 @@ AVSValue __cdecl Create_MP_Pipeline(AVSValue args, void* user_data, IScriptEnvir
 }
 
 MP_Pipeline::MP_Pipeline(const MP_Pipeline_parameter_storage_t& o, IScriptEnvironment* env)
-    : MP_Pipeline_parameter_storage_t(o)
+    : MP_Pipeline_parameter_storage_t(o),
+    _all_tcp(false)
 {
     memset(_instance_id, 0, sizeof(_instance_id));
     const std::string instance_id = platform::new_unique_id();
@@ -87,19 +89,29 @@ MP_Pipeline::MP_Pipeline(const MP_Pipeline_parameter_storage_t& o, IScriptEnviro
     std::string transport;
     if (platform::get_environment_variable("MPP_TRANSPORT", transport) && streqi(transport.c_str(), "tcp"))
     {
-        _net_token = platform::new_unique_id();
-        if (_net_token.empty())
-        {
-            env->ThrowError("MP_Pipeline: Unable to create a session token.");
-        }
-        try
-        {
-            _agent.reset(new NetLocalAgent(_net_token));
-        } catch (const std::exception& e) {
-            env->ThrowError("MP_Pipeline: %s", e.what());
-        }
+        _all_tcp = true;
+        ensure_local_agent(env);
     }
     this->create_pipeline(env);
+}
+
+void MP_Pipeline::ensure_local_agent(IScriptEnvironment* env)
+{
+    if (_agent)
+    {
+        return;
+    }
+    _net_token = platform::new_unique_id();
+    if (_net_token.empty())
+    {
+        env->ThrowError("MP_Pipeline: Unable to create a session token.");
+    }
+    try
+    {
+        _agent.reset(new NetLocalAgent(_net_token));
+    } catch (const std::exception& e) {
+        env->ThrowError("MP_Pipeline: %s", e.what());
+    }
 }
 
 MP_Pipeline::~MP_Pipeline()
@@ -140,12 +152,15 @@ std::string MP_Pipeline::client_call(int port) const
     auto target = _client_targets.find(port);
     if (target != _client_targets.end())
     {
-        // a remote block: its agent hands the connection over to the block's server
+        // a remote block: its agent hands the connection over to the block's server (also for a
+        // client on another agent's machine: it connects to this one)
         snprintf(call, sizeof(call), "MPP_NetClient(\"%s\", %d, \"%s\", %d, \"%s\", \"%s\", clip_index=clip_index)",
             _instance_id, port, target->second.host.c_str(), target->second.agent_port,
             target->second.session.c_str(), target->second.token.c_str());
-    } else if (_agent)
+    } else if (_local_net_servers.count(port))
     {
+        // a local block serving over TCP: the master's agent hands the connection over (a
+        // client on an agent's machine gets the reverse call instead, see start_block_slave)
         snprintf(call, sizeof(call), "MPP_NetClient(\"%s\", %d, \"127.0.0.1\", %d, \"%s\", \"%s\", clip_index=clip_index)",
             _instance_id, port, _agent->port(), NET_LOCAL_SESSION_ID, _net_token.c_str());
     } else {
@@ -292,7 +307,7 @@ void check_single_platform(const char* script, int block_number, IScriptEnvironm
     }
 }
 
-void MP_Pipeline::prepare_slave(slave_create_params* params, bool remote, IScriptEnvironment* env)
+void MP_Pipeline::prepare_slave(slave_create_params* params, bool remote, bool net, IScriptEnvironment* env)
 {
     params->slave_group = _slaves.get();
     scan_statement(params->script, PLATFORM_PATTERN, NULL, PLATFORM_SCAN_FORMAT, params->slave_platform);
@@ -303,7 +318,7 @@ void MP_Pipeline::prepare_slave(slave_create_params* params, bool remote, IScrip
         params->slave_platform[0] = 0;
     }
 
-    sprintf_append(params->script, "%s(\"%s\", %s()", (_agent || remote) ? "MPP_NetServer" : "MPP_SharedMemoryServer",
+    sprintf_append(params->script, "%s(\"%s\", %s()", (net || remote) ? "MPP_NetServer" : "MPP_SharedMemoryServer",
         _instance_id, GET_OUTPUT_PORT_FUNCTION_NAME);
 
     auto export_callback = [params] (const char* clip_var_name) {
@@ -368,11 +383,65 @@ void MP_Pipeline::prepare_slave(slave_create_params* params, bool remote, IScrip
     }
 }
 
-NetRemoteSession* MP_Pipeline::remote_session_for_block(const char* script, int block_number, IScriptEnvironment* env)
+void MP_Pipeline::scan_remote_blocks(IScriptEnvironment* env)
 {
+    // the blocks as create_pipeline splits them, on a copy
+    std::vector<char> copy(_script, _script + strlen(_script) + 1);
+    char* pos = copy.data();
+    _remote_blocks.assign(1, false);
+    while (true)
+    {
+        char* splitter_pos = NULL;
+        char* splitter_line = NULL;
+        if (!scan_statement(pos, SCRIPT_SPLITTER_PATTERN, &splitter_pos, NULL, &splitter_line))
+        {
+            break;
+        }
+        const size_t splitter_length = strlen(splitter_line);
+        free(splitter_line);
+        const char saved = *splitter_pos;
+        *splitter_pos = 0;
+        _remote_blocks.push_back(has_statement(pos, REMOTE_STATEMENT_START));
+        *splitter_pos = saved;
+        pos = splitter_pos + splitter_length;
+    }
+    if (has_statement(pos, REMOTE_STATEMENT_START))
+    {
+        env->ThrowError("MP_Pipeline: ### remote: the last script block runs in this process (the host application), it can't be remote");
+    }
+}
+
+bool MP_Pipeline::block_serves_network(int block_number, const char* script) const
+{
+    if (_all_tcp)
+    {
+        return true;
+    }
+    // the next block reads the clips; the exported ones may be passed on to any later block
+    const int next = block_number + 1;
+    if (next < (int)_remote_blocks.size() && _remote_blocks[next])
+    {
+        return true;
+    }
+    if (has_statement(script, EXPORT_CLIP_STATEMENT_START))
+    {
+        for (int i = next + 1; i < (int)_remote_blocks.size(); i++)
+        {
+            if (_remote_blocks[i])
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+std::vector<NetRemoteSession*> MP_Pipeline::remote_sessions_for_block(const char* script, int block_number, IScriptEnvironment* env)
+{
+    std::vector<NetRemoteSession*> result;
     if (!has_statement(script, REMOTE_STATEMENT_START))
     {
-        return nullptr;
+        return result;
     }
     if (count_statements(script, REMOTE_STATEMENT_START) > 1)
     {
@@ -385,14 +454,29 @@ NetRemoteSession* MP_Pipeline::remote_session_for_block(const char* script, int 
     }
     const std::string text = value;
     free((void*)value);
-    if (text.find(',') != std::string::npos)
+    std::vector<std::string> hosts;
+    size_t start = 0;
+    while (true)
     {
-        env->ThrowError("MP_Pipeline: script block %d: ### remote takes one host (several hosts for a branch: not yet)", block_number);
+        const size_t comma = text.find(',', start);
+        std::string host = text.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        const size_t first = host.find_first_not_of(" \t");
+        const size_t last = host.find_last_not_of(" \t");
+        host = first == std::string::npos ? std::string() : host.substr(first, last - first + 1);
+        if (host.empty())
+        {
+            env->ThrowError("MP_Pipeline: script block %d: invalid ### remote statement, use \"### remote: host[:port][, host[:port]...]\"", block_number);
+        }
+        hosts.push_back(host);
+        if (comma == std::string::npos)
+        {
+            break;
+        }
+        start = comma + 1;
     }
-    if (block_number != 1)
+    if (hosts.size() > 1 && !has_statement(script, BRANCH_STATEMENT_START))
     {
-        // its upstream block would have to serve it over the network: not yet
-        env->ThrowError("MP_Pipeline: script block %d: ### remote works in the first block only (for now)", block_number);
+        env->ThrowError("MP_Pipeline: script block %d: several ### remote hosts need ### branch (the branch processes run on them in turn)", block_number);
     }
     std::string error;
     if (!_remote_config)
@@ -403,41 +487,82 @@ NetRemoteSession* MP_Pipeline::remote_session_for_block(const char* script, int 
             env->ThrowError("MP_Pipeline: %s", error.c_str());
         }
     }
-    HostPort target;
-    if (!resolve_remote_host(*_remote_config, text, NET_DEFAULT_AGENT_PORT, target, error))
+    for (const std::string& host : hosts)
     {
-        env->ThrowError("MP_Pipeline: script block %d: ### remote: %s", block_number, error.c_str());
+        HostPort target;
+        if (!resolve_remote_host(*_remote_config, host, NET_DEFAULT_AGENT_PORT, target, error))
+        {
+            env->ThrowError("MP_Pipeline: script block %d: ### remote: %s", block_number, error.c_str());
+        }
+        const std::string key = target.host + ":" + std::to_string(target.port);
+        auto it = _remote_sessions.find(key);
+        if (it != _remote_sessions.end())
+        {
+            result.push_back(it->second.get());
+            continue;
+        }
+        try
+        {
+            std::unique_ptr<NetRemoteSession> session(new NetRemoteSession(target.host, target.port, remote_token(*_remote_config)));
+            result.push_back(session.get());
+            _remote_sessions[key] = std::move(session);
+        } catch (const std::exception& e) {
+            env->ThrowError("MP_Pipeline: script block %d: remote %s: %s", block_number, key.c_str(), e.what());
+        }
     }
-    const std::string key = target.host + ":" + std::to_string(target.port);
-    auto it = _remote_sessions.find(key);
-    if (it != _remote_sessions.end())
-    {
-        return it->second.get();
-    }
-    try
-    {
-        std::unique_ptr<NetRemoteSession> session(new NetRemoteSession(target.host, target.port, remote_token(*_remote_config)));
-        NetRemoteSession* result = session.get();
-        _remote_sessions[key] = std::move(session);
-        return result;
-    } catch (const std::exception& e) {
-        env->ThrowError("MP_Pipeline: script block %d: remote %s: %s", block_number, key.c_str(), e.what());
-    }
-    return nullptr;
+    return result;
 }
 
-void MP_Pipeline::start_block_slave(slave_create_params* params, NetRemoteSession* remote, int* port, IScriptEnvironment* env)
+static void replace_all(std::string& s, const std::string& from, const std::string& to)
+{
+    for (size_t pos = s.find(from); pos != std::string::npos; pos = s.find(from, pos + to.size()))
+    {
+        s.replace(pos, from.size(), to);
+    }
+}
+
+void MP_Pipeline::start_block_slave(slave_create_params* params, NetRemoteSession* remote, bool net, int* port, IScriptEnvironment* env)
 {
     if (!remote)
     {
+        if (net)
+        {
+            ensure_local_agent(env);
+        }
         std::unique_ptr<platform::ChildInput> slave_input;
         create_slave(env, params, port, slave_input);
         slave_started(*port, slave_input.get());
         _slave_inputs.push_back(std::move(slave_input));
+        if (net)
+        {
+            _local_net_servers.insert(*port);
+        }
         return;
     }
     std::string script, script_name_vars, error;
     prepare_remote_slave(env, params, port, script, script_name_vars);
+    // The clients of local blocks serving over TCP: the master never listens, so it opens their
+    // connections to the agent itself (reverse) and hands its end over to the local server; the
+    // agent hands the other end over to the remote slave as soon as it runs. One connection per
+    // server for the slave, its clients share it. (Unused ones, e.g. an inherited function of a
+    // block the slave does not read, just wait idle.)
+    for (int server : _local_net_servers)
+    {
+        const std::string local_call = client_call(server);
+        if (script.find(local_call) == std::string::npos)
+        {
+            continue;
+        }
+        char reverse_call[256];
+        snprintf(reverse_call, sizeof(reverse_call), "MPP_NetClient(\"%s\", %d, \"\", 0, \"%s\", \"\", clip_index=clip_index)",
+            _instance_id, server, NET_REVERSE_SESSION_ID);
+        replace_all(script, local_call, reverse_call);
+        std::unique_ptr<platform::Socket> connection = remote->open_reverse(*port, server, error);
+        if (!connection || !_agent->hand_over(server, *connection, error))
+        {
+            env->ThrowError("%s: Unable to connect block server %d to %s: %s", params->filter_name, server, remote->host().c_str(), error.c_str());
+        }
+    }
     if (!remote->start_slave(*port, params->slave_platform, script, script_name_vars, error))
     {
         // error is the agent's or the slave's output, never a format string
@@ -535,7 +660,8 @@ void end_prepare_downstream_clip_function(char* script)
     strcat(script, "}\n");
 }
 
-void MP_Pipeline::create_branch(char* script, char* next_script, int* slave_count, int block_number, NetRemoteSession* remote, IScriptEnvironment* env)
+void MP_Pipeline::create_branch(char* script, char* next_script, int* slave_count, int block_number,
+    const std::vector<NetRemoteSession*>& remote, bool net, IScriptEnvironment* env)
 {
     int branch_count = 0;
     char* thunk_size_str = NULL;
@@ -597,10 +723,12 @@ void MP_Pipeline::create_branch(char* script, char* next_script, int* slave_coun
             memset(&params, 0, sizeof(params));
             params.filter_name = "MP_Pipeline";
             params.script = buffer;
-            prepare_slave(&params, remote != nullptr, env);
+            // several hosts: the branch processes run on them in turn
+            NetRemoteSession* session = remote.empty() ? nullptr : remote[i % remote.size()];
+            prepare_slave(&params, session != nullptr, net, env);
 
             int port = -1;
-            start_block_slave(&params, remote, &port, env);
+            start_block_slave(&params, session, net, &port, env);
 
             sprintf_append(next_script, "%s%s", i == 0 ? "" : ", ", client_call(port).c_str());
 
@@ -641,6 +769,8 @@ void MP_Pipeline::create_pipeline(IScriptEnvironment* env)
     memset(branch_ports, 0, sizeof(branch_ports));
     bool completed = false;
 
+
+    scan_remote_blocks(env);
 
     auto cleanup = make_scope_exit([&]
     {
@@ -694,10 +824,11 @@ void MP_Pipeline::create_pipeline(IScriptEnvironment* env)
             process_pass_clip_statement(current_script_part, next_script_part, env);
             check_single_platform(current_script_part, block_number, env);
 
-            NetRemoteSession* remote = remote_session_for_block(current_script_part, block_number, env);
+            const std::vector<NetRemoteSession*> remote = remote_sessions_for_block(current_script_part, block_number, env);
+            const bool net = remote.empty() && block_serves_network(block_number, current_script_part);
             if (has_statement(current_script_part, BRANCH_STATEMENT_START))
             {
-                create_branch(current_script_part, next_script_part, &slave_count, block_number, remote, env);
+                create_branch(current_script_part, next_script_part, &slave_count, block_number, remote, net, env);
                 port = 0;
             } else {
                 append_prepare_last(current_script_part, block_number);
@@ -711,9 +842,10 @@ void MP_Pipeline::create_pipeline(IScriptEnvironment* env)
                 memset(&params, 0, sizeof(params));
                 params.filter_name = "MP_Pipeline";
                 params.script = current_script_part;
-                prepare_slave(&params, remote != nullptr, env);
+                NetRemoteSession* session = remote.empty() ? nullptr : remote[0];
+                prepare_slave(&params, session != nullptr, net, env);
 
-                start_block_slave(&params, remote, &port, env);
+                start_block_slave(&params, session, net, &port, env);
 				
 			int mt_mode, mt_threads;
 			bool mt_mode_b = false;
