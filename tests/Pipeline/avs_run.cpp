@@ -16,16 +16,29 @@
 //           or "Audio: none".
 //   -plain  sets the global variable MPP_PLAIN = true before loading the script: the audio
 //           scenarios then run their blocks without MP_Pipeline (the reference)
+//   -access <pattern>  requests the frames in this order instead (the speed tests of the network
+//           read-ahead), and prints "Access <pattern>: <requests> requests, <ms> ms[, hash <h>]":
+//             forward   0, 1, 2 ... (as without -access)
+//             backward  the last frame to 0
+//             step2     0, 2, 4 ...
+//             random    400 random frames (a fixed sequence)
+//             scrub     a jump to a random frame, then 24 frames forward, again and again
+//             stepback  30 frames forward, then 10 steps back, then on from the farthest one
+//             jitter    forward in groups of 4 out of order (1, 0, 3, 2), as the threads of a host
+//   -hash   with -access: a hash of every frame's pixels in the order of the requests (the same
+//           for the pipeline and for -plain / another transport)
 //
 // Exit code 0: every frame was delivered; 1: an error, its message on stderr ("Error: ...", the
 // AviSynth message includes "(<script>, line <n>)" as AVSMeter shows it); 2: usage / loading.
 
 #include "avisynth.h"
 
+#include <chrono>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
@@ -89,21 +102,88 @@ static uint64_t next_random(uint64_t& state)
     return state;
 }
 
+// the frame numbers of an -access pattern; empty: unknown pattern
+static std::vector<int> access_order(const std::string& pattern, int frames)
+{
+    std::vector<int> order;
+    uint64_t state = 0x2545F4914F6CDD1DULL;
+    if (pattern == "forward")
+    {
+        for (int n = 0; n < frames; n++) order.push_back(n);
+    } else if (pattern == "backward") {
+        for (int n = frames - 1; n >= 0; n--) order.push_back(n);
+    } else if (pattern == "step2") {
+        for (int n = 0; n < frames; n += 2) order.push_back(n);
+    } else if (pattern == "random") {
+        for (int i = 0; i < 400; i++) order.push_back((int)(next_random(state) % (uint64_t)frames));
+    } else if (pattern == "scrub") {
+        while ((int)order.size() < frames)
+        {
+            const int start = (int)(next_random(state) % (uint64_t)frames);
+            for (int n = start; n < start + 24 && n < frames; n++) order.push_back(n);
+        }
+    } else if (pattern == "stepback") {
+        for (int start = 0; start < frames; start += 30)
+        {
+            const int end = start + 30 < frames ? start + 30 : frames;
+            for (int n = start; n < end; n++) order.push_back(n);
+            for (int n = end - 2; n >= end - 11 && n >= 0; n--) order.push_back(n);
+        }
+    } else if (pattern == "jitter") {
+        static const int offsets[4] = { 1, 0, 3, 2 };
+        for (int group = 0; group < frames; group += 4)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                if (group + offsets[i] < frames) order.push_back(group + offsets[i]);
+            }
+        }
+    }
+    return order;
+}
+
+// the pixels of a frame (every plane's rows, without the padding)
+static void hash_frame(uint64_t& hash, const PVideoFrame& frame, const VideoInfo& vi)
+{
+    static const int yuv[4] = { PLANAR_Y, PLANAR_U, PLANAR_V, PLANAR_A };
+    static const int rgb[4] = { PLANAR_G, PLANAR_B, PLANAR_R, PLANAR_A };
+    const int* planes = vi.IsRGB() ? rgb : yuv;
+    int count = vi.NumComponents();
+    if (!vi.IsPlanar())
+    {
+        count = 1;
+    }
+    for (int p = 0; p < count; p++)
+    {
+        const int plane = vi.IsPlanar() ? planes[p] : 0;
+        const unsigned char* src = frame->GetReadPtr(plane);
+        for (int y = 0; y < frame->GetHeight(plane); y++)
+        {
+            hash_bytes(hash, src, (size_t)frame->GetRowSize(plane));
+            src += frame->GetPitch(plane);
+        }
+    }
+}
+
 int main(int argc, char** argv)
 {
     bool audio = false;
     bool plain = false;
+    bool hash_frames = false;
+    std::string access;
     int arg = 1;
     for (; arg < argc && argv[arg][0] == '-'; arg++)
     {
         if (strcmp(argv[arg], "-audio") == 0) audio = true;
         else if (strcmp(argv[arg], "-plain") == 0) plain = true;
+        else if (strcmp(argv[arg], "-hash") == 0) hash_frames = true;
+        else if (strcmp(argv[arg], "-access") == 0 && arg + 1 < argc) access = argv[++arg];
         else if (strcmp(argv[arg], "-chunk") == 0 && arg + 1 < argc && atoll(argv[arg + 1]) > 0) audio_chunk = atoll(argv[++arg]);
         else { fprintf(stderr, "unknown option: %s\n", argv[arg]); return 2; }
     }
     if (arg >= argc)
     {
-        fprintf(stderr, "usage: avs_run [-audio] [-chunk <samples>] [-plain] <script.avs> [avisynth library]\n");
+        fprintf(stderr, "usage: avs_run [-audio] [-chunk <samples>] [-plain] [-access <pattern> [-hash]] <script.avs> [avisynth library]\n");
         return 2;
     }
     const char* script = argv[arg];
@@ -165,6 +245,37 @@ int main(int argc, char** argv)
                 PClip clip = value.AsClip();
                 const VideoInfo vi = clip->GetVideoInfo();
                 const int frames = vi.num_frames;
+                if (!access.empty())
+                {
+                    const std::vector<int> order = access_order(access, frames);
+                    if (order.empty())
+                    {
+                        fprintf(stderr, "unknown access pattern: %s\n", access.c_str());
+                        env->DeleteScriptEnvironment();
+                        return 2;
+                    }
+                    uint64_t hash = HASH_START;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int n : order)
+                    {
+                        PVideoFrame frame = clip->GetFrame(n, env);
+                        if (hash_frames)
+                        {
+                            hash_frame(hash, frame, vi);
+                        }
+                    }
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    if (hash_frames)
+                    {
+                        printf("Access %s: %d requests, %.0f ms, hash %016llx\n", access.c_str(), (int)order.size(), ms, (unsigned long long)hash);
+                    } else {
+                        printf("Access %s: %d requests, %.0f ms\n", access.c_str(), (int)order.size(), ms);
+                    }
+                    clip = nullptr;
+                    value = AVSValue();
+                    env->DeleteScriptEnvironment();
+                    return 0;
+                }
                 const bool has_audio = audio && vi.HasAudio();
                 std::vector<unsigned char> buffer;
                 uint64_t frame_hash = HASH_START;

@@ -27,6 +27,70 @@ AVSValue __cdecl Create_NetClient(AVSValue args, void* user_data, IScriptEnviron
     return AVSValue();
 }
 
+// the number of requests with the same step that lock the read-ahead on that step (or move the
+// lock to another step), as PATTERN_LOCK_LENGTH in the AviSynth+ Prefetcher
+static const int NET_PATTERN_LOCK_LENGTH = 3;
+// payload buffers kept for reuse per connection
+static const size_t NET_SPARE_BUFFERS = 4;
+
+// MPP_NET_READ_AHEAD, or the default
+static int read_ahead_setting()
+{
+    static const int setting = []() {
+        std::string value;
+        if (!platform::get_environment_variable("MPP_NET_READ_AHEAD", value) || value.empty())
+        {
+            return NET_DEFAULT_READ_AHEAD;
+        }
+        return std::max(0, std::min(64, atoi(value.c_str())));
+    }();
+    return setting;
+}
+
+// the frames read ahead of a clip: the setting, fewer for large frames (the frames on the way and
+// the ones arrived, up to twice as many, within NET_READ_AHEAD_MAX_BYTES)
+static int read_ahead_frames(const VideoInfo& vi)
+{
+    if (!vi.HasVideo())
+    {
+        return 0;
+    }
+    int planes[4];
+    const int plane_count = get_transfer_planes(vi, planes);
+    size_t bytes = 0;
+    for (int p = 0; p < plane_count; p++)
+    {
+        bytes += (size_t)vi.RowSize(planes[p]) * (size_t)(vi.height >> vi.GetPlaneHeightSubsampling(planes[p]));
+    }
+    const size_t limit = NET_READ_AHEAD_MAX_BYTES / (2 * std::max<size_t>(1, bytes));
+    return (int)std::min<size_t>((size_t)read_ahead_setting(), limit);
+}
+
+static std::vector<uint8_t> take_buffer(NetClientConnection& c)
+{
+    std::vector<uint8_t> buffer;
+    if (!c.spare_buffers.empty())
+    {
+        buffer = std::move(c.spare_buffers.back());
+        c.spare_buffers.pop_back();
+    }
+    return buffer;
+}
+
+static void recycle_buffer(NetClientConnection& c, std::vector<uint8_t>&& buffer)
+{
+    if (buffer.capacity() > 0 && c.spare_buffers.size() < NET_SPARE_BUFFERS)
+    {
+        c.spare_buffers.push_back(std::move(buffer));
+    }
+}
+
+// request id a was sent before b (the ids wrap around)
+static bool sent_before(uint32_t a, uint32_t b)
+{
+    return (int32_t)(a - b) < 0;
+}
+
 // reads the NET_SERVER_HELLO in message into the connection; false: error tells why
 static bool read_server_hello(const NetMessage& message, NetClientConnection& connection, std::string& error)
 {
@@ -64,6 +128,7 @@ NetClient::NetClient(const NetClient_parameter_storage_t& o, IScriptEnvironment*
         env->ThrowError("MPP_NetClient: the server has %u clips, clip_index %d is invalid.", (unsigned)_connection->clips.size(), _clip_index);
     }
     _vi = _connection->clips[_clip_index];
+    _read_ahead = read_ahead_frames(_vi);
     if (is_v13_pixel_type(_vi.pixel_type))
     {
         bool supported = true;
@@ -146,9 +211,52 @@ NetClient::~NetClient()
 
 bool NetClient::exchange(uint16_t type, const NetWriter& request, NetMessage& reply, std::string& error)
 {
-    platform::Socket& socket = *_connection->socket;
     const uint32_t id = ++_connection->next_request_id;
-    if (!net_send(socket, type, id, request, error) || !net_receive(socket, reply, error))
+    return net_send(*_connection->socket, type, id, request, error) && receive_until(id, reply, error);
+}
+
+bool NetClient::receive_until(uint32_t id, NetMessage& reply, std::string& error)
+{
+    NetClientConnection& c = *_connection;
+    // the answers of the frames requested ahead before this request come first
+    while (!c.pending.empty() && sent_before(c.pending.front().request_id, id))
+    {
+        const NetClientConnection::Pending p = c.pending.front();
+        c.pending.pop_front();
+        NetClientConnection::Arrived a;
+        a.clip_index = p.clip_index;
+        a.frame = p.frame;
+        a.message.payload = take_buffer(c);
+        if (!net_receive(*c.socket, a.message, error))
+        {
+            return false;
+        }
+        if (a.message.request_id != p.request_id)
+        {
+            error = "unexpected answer from the server";
+            return false;
+        }
+        c.arrived.push_back(std::move(a));
+        // the frames nobody asked for go (the oldest first)
+        const size_t limit = 2 * (size_t)std::max(1, read_ahead_frames(c.clips[p.clip_index]));
+        size_t count = 0;
+        for (auto it = c.arrived.rbegin(); it != c.arrived.rend(); ++it)
+        {
+            count += it->clip_index == p.clip_index ? 1 : 0;
+        }
+        for (auto it = c.arrived.begin(); count > limit && it != c.arrived.end(); )
+        {
+            if (it->clip_index == p.clip_index)
+            {
+                recycle_buffer(c, std::move(it->message.payload));
+                it = c.arrived.erase(it);
+                count--;
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (!net_receive(*c.socket, reply, error))
     {
         return false;
     }
@@ -157,7 +265,195 @@ bool NetClient::exchange(uint16_t type, const NetWriter& request, NetMessage& re
         error = "unexpected answer from the server";
         return false;
     }
+    if (!c.pending.empty() && c.pending.front().request_id == id)
+    {
+        c.pending.pop_front();
+    }
     return true;
+}
+
+bool NetClient::send_frame_request(int n, uint32_t& id, std::string& error)
+{
+    NetWriter w;
+    w.u32((uint32_t)_clip_index);
+    w.i32(n);
+    id = ++_connection->next_request_id;
+    return net_send(*_connection->socket, NET_GET_FRAME, id, w, error);
+}
+
+bool NetClient::dense_window(int& step, int& farthest) const
+{
+    if (_recent_count < (unsigned)NET_DENSE_WINDOW)
+    {
+        return false;
+    }
+    const int* lo = std::min_element(_recent, _recent + NET_DENSE_WINDOW);
+    const int* hi = std::max_element(_recent, _recent + NET_DENSE_WINDOW);
+    if ((int64_t)*hi - *lo != NET_DENSE_WINDOW - 1)
+    {
+        return false;
+    }
+    bool seen[NET_DENSE_WINDOW] = {};
+    for (int v : _recent)
+    {
+        if (seen[v - *lo])
+        {
+            return false;
+        }
+        seen[v - *lo] = true;
+    }
+    // the direction: from the oldest request to the newest
+    const int oldest = _recent[_recent_count % NET_DENSE_WINDOW];
+    const int newest = _recent[(_recent_count - 1) % NET_DENSE_WINDOW];
+    step = newest > oldest ? 1 : -1;
+    farthest = step > 0 ? *hi : *lo;
+    return true;
+}
+
+void NetClient::update_pattern(int n, bool known)
+{
+    _recent[_recent_count % NET_DENSE_WINDOW] = n;
+    _recent_count++;
+    bool jump = false;
+    if (_locked)
+    {
+        const int64_t along = ((int64_t)n - _farthest) * _locked_pattern; // > 0: beyond the farthest
+        const int64_t reach = (int64_t)(_read_ahead + 1) * _locked_pattern * _locked_pattern;
+        if (known || (along > 0 && along <= reach))
+        {
+            // the pattern holds (a frame read ahead, or one just beyond them), also when the
+            // threads of the host ask for the frames slightly out of order
+            _pattern_hits = 0;
+            _pattern_misses = 0;
+            if (along > 0)
+            {
+                _farthest = n;
+                _last_requested = n;
+            }
+            _run++;
+            return;
+        }
+        // a little behind the farthest frame (out of order, or a step back) is no jump, but it
+        // counts for the pattern rules below
+        jump = !(along <= 0 && -along <= reach);
+    }
+    // the AviSynth+ Prefetcher's rules
+    const bool was_locked = _locked;
+    const int was_pattern = _locked_pattern;
+    int pattern = n - _last_requested;
+    _last_requested = n;
+    if (pattern == 0)
+    {
+        pattern = 1;
+    }
+    if (_locked)
+    {
+        if (_locked_pattern == pattern)
+        {
+            _pattern_hits = 0;   // tracks _pattern
+            _pattern_misses = 0; // tracks _locked_pattern
+        } else if (_pattern == pattern) {
+            _pattern_hits++;
+            _pattern_misses++;
+        } else {
+            _pattern_hits = 0;
+            _pattern_misses++;
+        }
+        _pattern = pattern;
+        if (_pattern_misses >= NET_PATTERN_LOCK_LENGTH && _pattern_hits >= NET_PATTERN_LOCK_LENGTH)
+        {
+            _locked_pattern = _pattern;
+            _pattern_hits = 0;
+            _pattern_misses = 0;
+        } else if (_pattern_misses >= NET_PATTERN_LOCK_LENGTH && _pattern_hits < NET_PATTERN_LOCK_LENGTH) {
+            _locked = false;
+        }
+    } else {
+        if (_pattern == pattern)
+        {
+            _pattern_hits++;
+            _pattern_misses = 0;
+        } else {
+            _pattern_hits = 0;
+            _pattern_misses++;
+        }
+        _pattern = pattern;
+        if (_pattern_hits >= NET_PATTERN_LOCK_LENGTH)
+        {
+            _locked_pattern = pattern;
+            _pattern_misses = 0;
+            _locked = true;
+        }
+    }
+
+    if (!_locked)
+    {
+        _run = 0;
+        int step, farthest;
+        if (dense_window(step, farthest))
+        {
+            // consecutive frames out of order: forward or backward from the farthest one
+            _locked = true;
+            _locked_pattern = _pattern = step;
+            _pattern_hits = _pattern_misses = 0;
+            _farthest = farthest;
+            _run = NET_DENSE_WINDOW;
+        }
+    } else if (!was_locked || _locked_pattern != was_pattern) {
+        // a new pattern: the requests that locked it are the run so far
+        _farthest = n;
+        _run = NET_PATTERN_LOCK_LENGTH + 1;
+    } else if (jump) {
+        // the same pattern after a jump: the read-ahead starts small from here
+        _farthest = n;
+        _run = 0;
+    }
+}
+
+bool NetClient::read_ahead(int n, std::string& error)
+{
+    if (_read_ahead <= 0 || !_locked)
+    {
+        return true; // nothing is read ahead without a pattern (it would delay the next request)
+    }
+    // the depth grows with the run of requests that fit the pattern
+    const int depth = std::min(_read_ahead, (_run + 1) / 2);
+    NetClientConnection& c = *_connection;
+    int on_the_way = 0;
+    for (const auto& p : c.pending)
+    {
+        on_the_way += p.clip_index == _clip_index ? 1 : 0;
+    }
+    for (int i = 1; i <= depth && on_the_way < depth; i++)
+    {
+        const int64_t f = (int64_t)n + (int64_t)_locked_pattern * i;
+        if (f < 0 || f >= _vi.num_frames)
+        {
+            break;
+        }
+        const auto same = [&](int clip_index, int frame) { return clip_index == _clip_index && frame == (int)f; };
+        const int delivered = (int)std::min<unsigned>(_delivered_count, NET_DELIVERED_HISTORY);
+        if (std::find(_delivered, _delivered + delivered, (int)f) != _delivered + delivered ||std::any_of(c.pending.begin(), c.pending.end(), [&](const NetClientConnection::Pending& p) { return same(p.clip_index, p.frame); }) ||
+            std::any_of(c.arrived.begin(), c.arrived.end(), [&](const NetClientConnection::Arrived& a) { return same(a.clip_index, a.frame); }))
+        {
+            continue;
+        }
+        uint32_t id;
+        if (!send_frame_request((int)f, id, error))
+        {
+            return false;
+        }
+        c.pending.push_back(NetClientConnection::Pending{ id, _clip_index, (int)f });
+        on_the_way++;
+    }
+    return true;
+}
+
+void NetClient::throw_on_lost(const std::string& error, IScriptEnvironment* env)
+{
+    _connection->lost_error = error;
+    _connection->lost = true;
+    throw_lost(env);
 }
 
 void NetClient::throw_lost(IScriptEnvironment* env)
@@ -183,33 +479,76 @@ void NetClient::throw_reply_error(const NetMessage& reply, IScriptEnvironment* e
 PVideoFrame NetClient::GetFrame(int n, IScriptEnvironment* env)
 {
     NetClientConnection& c = *_connection;
-    std::lock_guard<std::mutex> guard(c.lock);
-    if (c.lost)
+    NetMessage reply;
     {
-        throw_lost(env);
+        std::lock_guard<std::mutex> guard(c.lock);
+        if (c.lost)
+        {
+            throw_lost(env);
+        }
+        auto arrived = std::find_if(c.arrived.begin(), c.arrived.end(),
+            [&](const NetClientConnection::Arrived& a) { return a.clip_index == _clip_index && a.frame == n; });
+        auto pending = c.pending.end();
+        if (arrived == c.arrived.end())
+        {
+            pending = std::find_if(c.pending.begin(), c.pending.end(),
+                [&](const NetClientConnection::Pending& p) { return p.clip_index == _clip_index && p.frame == n; });
+        }
+        update_pattern(n, arrived != c.arrived.end() || pending != c.pending.end());
+        _delivered[_delivered_count % NET_DELIVERED_HISTORY] = n;
+        _delivered_count++;
+        std::string error;
+        if (arrived != c.arrived.end())
+        {
+            reply = std::move(arrived->message);
+            c.arrived.erase(arrived);
+            if (!read_ahead(_farthest, error))
+            {
+                throw_on_lost(error, env);
+            }
+        } else {
+            uint32_t id = 0;
+            if (pending != c.pending.end())
+            {
+                id = pending->request_id;
+            } else if (!send_frame_request(n, id, error)) {
+                throw_on_lost(error, env);
+            }
+            // the next requests go out before this answer is read: the server works on them
+            // while this frame is on its way and while the host works on it
+            reply.payload = take_buffer(c);
+            if (!read_ahead(_farthest, error) || !receive_until(id, reply, error))
+            {
+                throw_on_lost(error, env);
+            }
+        }
     }
-    NetWriter w;
-    w.u32((uint32_t)_clip_index);
-    w.i32(n);
-    std::string error;
-    if (!exchange(NET_GET_FRAME, w, c.reply, error))
+    // the copy into the frame without the connection's lock (the threads of a host copy in parallel)
+    PVideoFrame frame = decode_frame(reply, n, env);
     {
-        c.lost_error = error;
-        c.lost = true;
-        throw_lost(env);
+        std::lock_guard<std::mutex> guard(c.lock);
+        recycle_buffer(c, std::move(reply.payload));
     }
-    if (c.reply.type != NET_FRAME)
-    {
-        throw_reply_error(c.reply, env);
-    }
+    return frame;
+}
 
+PVideoFrame NetClient::decode_frame(const NetMessage& reply, int n, IScriptEnvironment* env)
+{
+    if (reply.type != NET_FRAME)
+    {
+        throw_reply_error(reply, env);
+    }
     PVideoFrame frame = SafeNewVideoFrame(env, _vi);
     std::string props_error;
     try
     {
-        NetReader r(c.reply.payload.data(), c.reply.payload.size());
-        r.u32(); // clip index
-        r.i32(); // frame number
+        NetReader r(reply.payload.data(), reply.payload.size());
+        const uint32_t clip_index = r.u32();
+        const int32_t frame_number = r.i32();
+        if (clip_index != (uint32_t)_clip_index || frame_number != n)
+        {
+            throw std::runtime_error("unexpected answer from the server (another frame)");
+        }
         if (r.u8() != 0)
         {
             throw std::runtime_error("compressed frames are not supported");

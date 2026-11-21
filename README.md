@@ -139,6 +139,8 @@ max_sessions = 4
 - When the master ends, crashes or goes silent for 10 s, the agent ends its slaves.
 - Frames are sent uncompressed: 1080p YV12 is about 35 fps on 1 GbE. Worth it for slow, heavy
   blocks.
+- Read-ahead: the reading side asks for the next frames before they are needed, so the network's
+  round trip does not add up per frame. See [Read-ahead](#read-ahead).
 - How the blocks connect (the master never listens, only the agents do):
   - remote block -> a block on this machine: the reading process connects to the agent;
   - a block on this machine -> remote block: the master connects to the agent and hands the
@@ -152,6 +154,74 @@ max_sessions = 4
   block over several hosts gets all its input over the network.
 - MPP_TRANSPORT=tcp (environment) runs every local hop over TCP on 127.0.0.1 too: a test of the
   network code on one machine.
+
+### Read-ahead
+
+Without read-ahead each frame costs a full round trip: the request goes out, the server works,
+the frame comes back, and only then goes the next request. The server answers the requests of a
+connection in order, so the reading side (MPP_NetClient) sends the requests of the frames it
+expects next without waiting for the answers. The server then works on them while a frame is on
+its way and while the host works on it.
+
+Which frames come next is guessed from the access pattern, with the pattern lock of the
+AviSynth+ Prefetcher (Prefetcher.cpp): the step between two requests has to repeat three times
+to lock (forward, backward, every n-th frame), and three misses unlock or move it to a new step.
+The Prefetcher reads ahead with spare threads; here a frame read ahead in vain holds up the next
+real request on the connection, so the rules are stricter:
+
+- No pattern locked, nothing read ahead (the Prefetcher reads the next frames then too).
+- The depth grows with the run of requests that fit the pattern (half of it, up to the setting)
+  and starts again after a jump: a short run after a seek wastes few frames.
+- A request of a frame already read ahead, or just beyond them, keeps the lock; one a little
+  behind (out of order, a step back) is no jump. Six requests covering six consecutive frames lock
+  too, in any order: the threads of a multithreaded host ask for frames out of order (1, 0, 3, 2,
+  5, 4 never repeats a step).
+- The last 64 frames delivered are never read ahead (an out-of-order host asked for them already).
+- A frame read ahead that fails on the server reports its error only if it is asked for.
+
+MPP_NET_READ_AHEAD (environment of the reading process: the host, or the agent for its slaves)
+sets the frames read ahead per clip at most: default 4, 0: off; fewer for large frames (256 MB
+per reader at most).
+
+Measured with tests/NetBench/bench_net.sh on Linux (simulated networks: netem on the loopback
+device), 240 frames 1280x720 YV12 (a frame takes about 11 ms at 1 Gbit/s), read-ahead 4 against
+off. wan: 10 ms round trip, 1 Gbit/s; lan: 0.2 ms round trip, 1 Gbit/s; loopback: no delay or
+limit. The frames were the same in every run.
+
+Without read-ahead a frame costs the round trip + the transfer + the block's work (it works one
+frame ahead by default) + the host's work, one after the other; with read-ahead they overlap, and
+a frame costs about the slowest of them. So the gain depends on how the work per frame compares
+with the network.
+
+Little work per frame (about 2 ms on the agent, 1-2 ms in the host): the network is the limit.
+
+| access pattern | wan | lan | loopback |
+|---|---|---|---|
+| forward, backward, every 2nd frame | 2.0-2.2x | 1.15-1.36x | 1.3-1.7x |
+| scrub (a seek, 24 frames forward), step back (30 forward, 10 back), out of order | 1.5-2.0x | 1.04-1.29x | 1.2-1.75x |
+| random | 1.00x | 1.00x | 1.00x |
+| multithreaded host (Prefetch(4) after the pipeline), all patterns | 1.0-2.0x | 0.98-1.22x | 0.93-1.29x |
+
+The scenarios: one hop (the source block remote), two hops (a local source, a remote filter, the
+host: the frames cross twice), a remote filter (eight Blur), and the multithreaded host.
+
+The work per frame on the agent (one hop, forward / backward):
+
+| work per frame | wan | lan | loopback |
+|---|---|---|---|
+| about 2 ms | 2.06x / 2.04x | 1.24x / 1.23x | 1.38x / 1.36x |
+| about 10 ms | 2.63x / 2.59x | 1.94x / 1.93x | 1.14x / 1.08x |
+| about 41 ms | 1.62x / 1.57x | 1.30x / 1.28x | 1.30x / 1.10x |
+| about 41 ms, `### prefetch: 4, 0` | 1.14x / 1.87x | 1.21x / 1.92x | 0.99x / 1.97x |
+
+- The most is gained when the work is about as long as the round trip and the transfer: they then
+  hide each other (10 ms: 2.6x with a 10 ms round trip, 1.9x on the LAN, where the transfer is
+  most of the network's time).
+- A slow block is the limit itself: forward reading gains little once the block works ahead on
+  its own (`### prefetch`).
+- Backward reading still gains about 2x then: `### prefetch` works ahead forward only, and without
+  read-ahead it even slows backward reading down (82 ms per frame instead of 41: the block computes
+  frames nobody asked for, then the requested ones).
 
 ### Firewall
 
@@ -271,6 +341,9 @@ audio) are TCPDeliver's. `### remote` uses no code of it.
 - tests/Pipeline/run_tests.sh: the same on Linux, with the avs_run test host (cmake -DMPP_BUILD_TESTS=ON).
 - Both start two test agents on 127.0.0.1 for the remote_*.avs scenarios; -Transport tcp
   (Windows) / MPP_TRANSPORT=tcp (Linux) runs every scenario with the network transport.
+- tests/NetBench/bench_net.sh: speed tests of the network read-ahead on Linux, on simulated
+  networks (netem in a private network namespace, no root): every scenario with several access
+  patterns (avs_run -access), read-ahead off and on, the frames compared.
 - tests/FrameProps: serializer unit test.
 See the comments in the files.
 
@@ -287,7 +360,11 @@ See the comments in the files.
 * Network transport: MPP_NetServer / MPP_NetClient. The agent hands each connection over to the
   slave (Windows: WSADuplicateSocket, also on XP; Linux: SCM_RIGHTS through the slave's stdin,
   now a Unix socket pair). MPP_TRANSPORT=tcp runs every local hop over TCP (tests).
-* Tests: remote_*.avs and audio_remote*.avs with two test agents; run_tests.ps1 -Transport tcp.
+* Network read-ahead: MPP_NetClient detects the access pattern (the AviSynth+ Prefetcher's pattern
+  lock, adapted: nothing read ahead without a pattern, the depth grows with the run, frames out
+  of order lock too) and sends the next requests before the answers come (MPP_NET_READ_AHEAD).
+* Tests: remote_*.avs and audio_remote*.avs with two test agents; run_tests.ps1 -Transport tcp;
+  tests/NetBench (speed); avs_run -access / -hash.
 
 In short (2.0 and 2.1):
   - Audio is passed between the processes (2.1)
