@@ -344,6 +344,8 @@ audio) are TCPDeliver's. `### remote` uses no code of it.
 - tests/NetBench/bench_net.sh: speed tests of the network read-ahead on Linux, on simulated
   networks (netem in a private network namespace, no root): every scenario with several access
   patterns (avs_run -access), read-ahead off and on, the frames compared.
+  tests/NetBench/bench_net.ps1: the same on Windows, loopback only, for comparing AviSynth+ builds
+  in the host process (-Variants "name=AviSynth.dll;VAR=value").
 - tests/FrameProps: serializer unit test.
 See the comments in the files.
 

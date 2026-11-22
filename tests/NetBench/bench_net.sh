@@ -13,8 +13,12 @@
 #
 # usage: bench_net.sh <build dir> [profile ...]   (default: loopback lan wan)
 # environment: AVS_LIBRARY (default libavisynth.so), BENCH_FRAMES (default 240),
-#   BENCH_PATTERNS (default: forward backward step2 random scrub stepback jitter),
-#   BENCH_SCENARIOS (default: every *.avs here), BENCH_READ_AHEAD (the "on" setting, default 4)
+#   BENCH_PATTERNS (default: forward backward step2 random random_long scrub stepback jitter),
+#   BENCH_SCENARIOS (default: every *.avs here), BENCH_READ_AHEAD (the "on" setting, default 4),
+#   BENCH_RANDOM_FRAMES (the clip of random_long, default 2400)
+# The patterns are avs_run's -access patterns; random_long is "random" (400 random frames) on a
+# clip of BENCH_RANDOM_FRAMES: the jumps rarely meet a frame twice, as a GUI seeking in a long
+# clip (on the short clip every frame comes about 1.7 times: the host's caches answer many).
 # The results also go to out/bench_<time>.txt. Everything takes about an hour (the slow* scenarios
 # most of it): select with BENCH_SCENARIOS / BENCH_PATTERNS.
 # The scenarios: one_hop (the source block remote, little work), two_hops (a local source, a
@@ -37,7 +41,8 @@ plugin="$build/libmp_pipeline.so"
 host="$build/avs_run"
 avs_library="${AVS_LIBRARY:-libavisynth.so}"
 frames="${BENCH_FRAMES:-240}"
-patterns="${BENCH_PATTERNS:-forward backward step2 random scrub stepback jitter}"
+random_frames="${BENCH_RANDOM_FRAMES:-2400}"
+patterns="${BENCH_PATTERNS:-forward backward step2 random random_long scrub stepback jitter}"
 read_ahead_on="${BENCH_READ_AHEAD:-4}"
 profiles="${*:-loopback lan wan}"
 scenarios="$BENCH_SCENARIOS"
@@ -52,11 +57,14 @@ ip link set lo up || exit 2
 mkdir -p "$here/out"
 result_file="$here/out/bench_$(date +%Y%m%d_%H%M%S).txt"
 export MPP_REMOTE_TOKEN="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-cat > "$here/_config.avsi" <<EOF
+# the settings the scenarios import; the clip length depends on the pattern
+write_config() {
+  cat > "$here/_config.avsi" <<EOF
 global MPP_DLL = "$plugin"
 global REMOTE_HOST = "127.0.0.1:$port"
-global BENCH_FRAMES = $frames
+global BENCH_FRAMES = $1
 EOF
+}
 
 agent_pid=
 stop_agent() { [ -n "$agent_pid" ] && { kill "$agent_pid" 2>/dev/null; wait "$agent_pid" 2>/dev/null; }; agent_pid=; }
@@ -82,8 +90,14 @@ set_profile() {
 
 # one run: prints "<ms> <hash>" or "FAIL <message>"
 run_one() {
-  local out
-  out="$(MPP_NET_READ_AHEAD="$1" timeout 600 "$host" -access "$2" -hash "$here/$3.avs" "$avs_library" 2>&1)"
+  local out access="$2"
+  if [ "$2" = random_long ]; then
+    access=random
+    write_config "$random_frames"
+  else
+    write_config "$frames"
+  fi
+  out="$(MPP_NET_READ_AHEAD="$1" timeout 600 "$host" -access "$access" -hash "$here/$3.avs" "$avs_library" 2>&1)"
   local line="$(grep -m1 '^Access ' <<<"$out")"
   if [ -z "$line" ]; then
     echo "FAIL $(grep -m1 -i error <<<"$out")"
