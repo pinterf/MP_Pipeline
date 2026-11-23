@@ -66,7 +66,7 @@ handed over with "### export clip" and "### pass clip".
 | --- | --- |
 | `### ###` | Ends a block (the splitter line). |
 | `### branch: n[, thunk size]` | Runs the block in n processes, each one produces a share of the frames. For spatial filters. |
-| `### prefetch: max frames, frames behind` | The block works ahead of the requests, caching up to max frames. |
+| `### prefetch: max frames, frames behind` | The block works ahead of the requests, caching up to max frames: forward, or backward after two steps back. |
 | `### export clip: a, b` | Makes clip variables (max. 8) of the block available in the next block. |
 | `### pass clip: a` | Passes a clip received from upstream on: it is available in the next block as well. |
 | `### platform: win32\|win64` | Runs the block in a slave of that bitness. Windows x86 / x64 only, ignored on ARM64 and Linux (a native slave). |
@@ -212,16 +212,17 @@ The work per frame on the agent (one hop, forward / backward):
 | about 2 ms | 2.06x / 2.04x | 1.24x / 1.23x | 1.38x / 1.36x |
 | about 10 ms | 2.63x / 2.59x | 1.94x / 1.93x | 1.14x / 1.08x |
 | about 41 ms | 1.62x / 1.57x | 1.30x / 1.28x | 1.30x / 1.10x |
-| about 41 ms, `### prefetch: 4, 0` | 1.14x / 1.87x | 1.21x / 1.92x | 0.99x / 1.97x |
+| about 41 ms, `### prefetch: 4, 0` (*) | 1.14x / 1.87x | 1.21x / 1.92x | 0.99x / 1.97x |
 
 - The most is gained when the work is about as long as the round trip and the transfer: they then
   hide each other (10 ms: 2.6x with a 10 ms round trip, 1.9x on the LAN, where the transfer is
   most of the network's time).
 - A slow block is the limit itself: forward reading gains little once the block works ahead on
   its own (`### prefetch`).
-- Backward reading still gains about 2x then: `### prefetch` works ahead forward only, and without
-  read-ahead it even slows backward reading down (82 ms per frame instead of 41: the block computes
-  frames nobody asked for, then the requested ones).
+- (*) Measured before `### prefetch` learned to work ahead backward (see the change log): it
+  worked ahead forward only then, and without read-ahead backward reading took 82 ms per frame
+  instead of 41 (the block computed frames nobody asked for, then the requested ones). Backward
+  reading without read-ahead is faster now, so the read-ahead gains less there than this row says.
 
 ### Firewall
 
@@ -365,6 +366,11 @@ See the comments in the files.
 * Network read-ahead: MPP_NetClient detects the access pattern (the AviSynth+ Prefetcher's pattern
   lock, adapted: nothing read ahead without a pattern, the depth grows with the run, frames out
   of order lock too) and sends the next requests before the answers come (MPP_NET_READ_AHEAD).
+* "### prefetch" works ahead in the direction of the requests: backward after two steps back
+  (forward again after two steps forward or a seek), and a step back keeps the frames already
+  computed. Before, every step back cleared the block's cache, and the block then computed the
+  frames after it again, which the next step back had to wait for: stepping back through a slow
+  block (30 frames forward, 10 back) is 1.45x faster with shared memory, 1.48x over TCP.
 * Tests: remote_*.avs and audio_remote*.avs with two test agents; run_tests.ps1 -Transport tcp;
   tests/NetBench (speed); avs_run -access / -hash.
 

@@ -122,6 +122,8 @@ in a native slave process, so scripts written for Windows work unchanged.
 
 Enable prefetching. Please see example above for details.
 
+The process works ahead in the direction of the requests: forward, or backward after two steps back (forward again after two steps forward or a seek). A step back keeps the frames already computed.
+
 Note: Don't enable prefetching in processes that require random access (such as processes that are upstream of branched process) unless you know what you are doing, otherwise performance may be significantly degraded.
 
 #######################################################

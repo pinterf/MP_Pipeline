@@ -14,10 +14,10 @@
 class ClipInfo
 {
 public:
-    ClipInfo(PClip clip) : 
-      clip(clip), 
-      frame_cache(), 
-      cache_frame_start(0), 
+    ClipInfo(PClip clip) :
+      clip(clip),
+      frame_cache(),
+      cache_frame_start(0),
       last_requested_frame(0),
       error_msg()
     {
@@ -29,6 +29,15 @@ public:
     int cache_frame_start;
     int last_requested_frame;
     std::string error_msg;
+
+    // the direction of the work ahead (1: forward, -1: backward); it changes after two
+    // consecutive steps the other way, so the out-of-order requests of a multithreaded reader do
+    // not flip it. paused: the first step the other way missed the cache, nothing is worked ahead
+    // until the next request (the frames ahead in the old direction were just dropped).
+    int direction = 1;
+    int direction_votes = 0;
+    bool paused = false;
+    int previous_request = -1;
 
     // we assume that vi never changes to improve performance
     // actually other filters may have bigger problem if vi changes
@@ -75,6 +84,8 @@ private:
     
     void fetch_frame(ClipInfo& clip, int n);
     PVideoFrame try_get_frame(ClipInfo& clip, int n);
+    // the direction of the requests (with _lock held); miss: n is not in the cache
+    void update_direction(ClipInfo& clip, int n, bool miss);
 
     std::atomic<bool> _shutdown;
     int _max_cache_frames;

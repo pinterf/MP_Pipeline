@@ -54,14 +54,32 @@ unsigned FrameFetcher::thread_proc()
                     for (size_t i = 0; i < (int)_clips.size(); i++)
                     {
                         ClipInfo& clip = _clips[i];
-                        int next_uncached_frame = clip.cache_frame_start + (int)clip.frame_cache.size();
-                        if (next_uncached_frame >= clip.vi.num_frames)
+                        if (clip.paused)
                         {
                             continue;
                         }
+                        const int cache_end = clip.cache_frame_start + (int)clip.frame_cache.size();
+                        int next_uncached_frame;
                         int cache_space = _max_cache_frames - (int)clip.frame_cache.size();
-                        cache_space += max(0, (clip.last_requested_frame - clip.cache_frame_start) - _cache_behind);
-                        if (cache_space <= 0) 
+                        if (clip.direction < 0)
+                        {
+                            // backward: below the cached frames; the frames more than cache_behind
+                            // above the last request may go
+                            if (clip.frame_cache.empty() || clip.cache_frame_start <= 0)
+                            {
+                                continue;
+                            }
+                            next_uncached_frame = clip.cache_frame_start - 1;
+                            cache_space += max(0, (cache_end - 1 - clip.last_requested_frame) - _cache_behind);
+                        } else {
+                            next_uncached_frame = cache_end;
+                            if (next_uncached_frame >= clip.vi.num_frames)
+                            {
+                                continue;
+                            }
+                            cache_space += max(0, (clip.last_requested_frame - clip.cache_frame_start) - _cache_behind);
+                        }
+                        if (cache_space <= 0)
                         {
                             continue;
                         }
@@ -127,6 +145,48 @@ void FrameFetcher::work_item_completed(unsigned wait_time)
 void FrameFetcher::fetch_frame(ClipInfo& clip, int n)
 {
     int fetch_start = -1;
+
+    { // lock start
+        std::lock_guard<std::mutex> lock(_lock);
+        if (!clip.frame_cache.empty() && n == clip.cache_frame_start - 1)
+        {
+            // the frame just below the cached ones (a step back, or working ahead backward): the
+            // cache grows downward, the frames above go when it is full
+            while (!clip.frame_cache.empty() && (int)clip.frame_cache.size() + 1 > _max_cache_frames)
+            {
+                TRACE("Removing frame %d from cache", clip.cache_frame_start + (int)clip.frame_cache.size() - 1);
+                clip.frame_cache.pop_back();
+            }
+            if (!clip.frame_cache.empty())
+            {
+                fetch_start = n; // below the cache: see the end of this function
+            }
+        }
+    } // lock end
+    if (fetch_start >= 0)
+    {
+        PVideoFrame frame = try_get_frame(clip, n);
+        if (!frame)
+        {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(_lock);
+        // only the worker thread changes the cache (an error cleared it)
+        if (!clip.frame_cache.empty() && clip.cache_frame_start == n + 1)
+        {
+            clip.frame_cache.push_front(frame);
+        } else {
+            clip.frame_cache.clear();
+            clip.frame_cache.push_back(frame);
+        }
+        clip.cache_frame_start = n;
+        TRACE("Adding frame %d to cache (below)", n);
+        if (_new_frame_callback)
+        {
+            _new_frame_callback();
+        }
+        return;
+    }
 
     { // lock start
         std::lock_guard<std::mutex> lock(_lock);
@@ -303,11 +363,47 @@ const VideoInfo& FrameFetcher::GetVideoInfo(int clip_index)
     return clip.vi;
 }
 
+void FrameFetcher::update_direction(ClipInfo& clip, int n, bool miss)
+{
+    const int previous = clip.previous_request;
+    clip.previous_request = n;
+    clip.paused = false;
+    if (previous < 0 || n == previous)
+    {
+        return;
+    }
+    const int step = n - previous;
+    // a larger step is a seek: the work ahead goes forward again (as before)
+    const int seek_step = max(_max_cache_frames, 4);
+    if (step > seek_step || step < -seek_step)
+    {
+        clip.direction = 1;
+        clip.direction_votes = 0;
+        return;
+    }
+    const int direction = step > 0 ? 1 : -1;
+    if (direction == clip.direction)
+    {
+        clip.direction_votes = 0;
+        return;
+    }
+    if (++clip.direction_votes >= 2)
+    {
+        TRACE("Working ahead %s", direction > 0 ? "forward" : "backward");
+        clip.direction = direction;
+        clip.direction_votes = 0;
+    } else if (miss) {
+        // the first step the other way: the frames ahead in the old direction are of no use now
+        clip.paused = true;
+    }
+}
+
 PVideoFrame FrameFetcher::GetFrame(int clip_index, int n, IScriptEnvironment* env)
 {
     assert(env == _env);
     assert(clip_index >= 0 && clip_index < (int)_clips.size());
     bool already_set_fetching_flag = false;
+    bool direction_updated = false;
     while (true)
     {
         { // lock start
@@ -321,7 +417,13 @@ PVideoFrame FrameFetcher::GetFrame(int clip_index, int n, IScriptEnvironment* en
             {
                 env->ThrowError(clip.error_msg.c_str());
             }
-            if (n >= clip.cache_frame_start && n < clip.cache_frame_start + (int)clip.frame_cache.size())
+            const bool cached = n >= clip.cache_frame_start && n < clip.cache_frame_start + (int)clip.frame_cache.size();
+            if (!direction_updated)
+            {
+                update_direction(clip, n, !cached);
+                direction_updated = true;
+            }
+            if (cached)
             {
                 clip.last_requested_frame = n;
                 if (already_set_fetching_flag)
