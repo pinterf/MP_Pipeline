@@ -386,6 +386,9 @@ In short (2.0 to 2.2):
 * avisynth.h of AviSynth+ interface V15. The 16 bit float (half) formats (YUV420PH ... YUVA410PH, YH,
   YAH, RGBPH, RGBAPH) are passed between the processes. Such a clip needs AviSynth+ with interface
   V15 or later in the receiving process too, otherwise a clear error says so.
+* Fix (Windows XP): a slave could hang at the start (its reader of the master's messages blocked the
+  initialization of avisynth.dll); the agent did not start with its default allow list (XP without
+  IPv6 could not parse ::1). Tested on XP SP3 and on Linux aarch64 (Raspberry Pi 5) too.
 * Tests: remote_*.avs and audio_remote*.avs with two test agents; run_tests.ps1 -Transport tcp;
   tests/NetBench (speed); avs_run -access / -hash; formats_half_a/b.avs and
   error_format_half_old_core.avs (16 bit float).

@@ -2,6 +2,7 @@
 #include "RemoteConfig.h"
 
 #include <sstream>
+#include <stdio.h>
 #include <stdlib.h>
 
 static std::string to_lower(std::string s)
@@ -25,6 +26,90 @@ static std::string trim(const std::string& s)
     }
     const size_t e = s.find_last_not_of(" \t\r\n");
     return s.substr(b, e - b + 1);
+}
+
+// A numeric IPv6 address ("::1", "fe80::1:2", "::ffff:1.2.3.4") without the system: Windows XP
+// without its IPv6 stack can't parse one, but an allow list entry must not depend on that.
+static bool parse_ipv6_text(const std::string& text, uint8_t bytes[16])
+{
+    uint16_t head[8], tail[8];
+    int head_count = 0, tail_count = 0;
+    bool gap = false;
+    size_t i = 0;
+    if (text.compare(0, 2, "::") == 0)
+    {
+        gap = true;
+        i = 2;
+    }
+    while (i < text.size())
+    {
+        const size_t end = text.find(':', i);
+        const std::string group = text.substr(i, end == std::string::npos ? std::string::npos : end - i);
+        if (group.find('.') != std::string::npos)
+        {
+            // an IPv4 tail: the last two groups
+            unsigned a, b, c, d;
+            char extra;
+            if (end != std::string::npos || sscanf(group.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) != 4 ||
+                a > 255 || b > 255 || c > 255 || d > 255)
+            {
+                return false;
+            }
+            uint16_t* groups = gap ? tail : head;
+            int& count = gap ? tail_count : head_count;
+            if (count > 6)
+            {
+                return false;
+            }
+            groups[count++] = (uint16_t)(a << 8 | b);
+            groups[count++] = (uint16_t)(c << 8 | d);
+            break;
+        }
+        if (group.empty() || group.size() > 4 || group.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+        {
+            return false;
+        }
+        uint16_t* groups = gap ? tail : head;
+        int& count = gap ? tail_count : head_count;
+        if (count >= 8)
+        {
+            return false;
+        }
+        groups[count++] = (uint16_t)strtoul(group.c_str(), nullptr, 16);
+        if (end == std::string::npos)
+        {
+            break;
+        }
+        i = end + 1;
+        if (text.compare(end, 2, "::") == 0)
+        {
+            if (gap)
+            {
+                return false; // a second "::"
+            }
+            gap = true;
+            i = end + 2;
+        }
+    }
+    if ((gap && head_count + tail_count > 7) || (!gap && head_count != 8))
+    {
+        return false;
+    }
+    uint16_t all[8] = {};
+    for (int k = 0; k < head_count; k++)
+    {
+        all[k] = head[k];
+    }
+    for (int k = 0; k < tail_count; k++)
+    {
+        all[8 - tail_count + k] = tail[k];
+    }
+    for (int k = 0; k < 8; k++)
+    {
+        bytes[2 * k] = (uint8_t)(all[k] >> 8);
+        bytes[2 * k + 1] = (uint8_t)(all[k] & 0xFF);
+    }
+    return true;
 }
 
 bool IniFile::load(const sys_string& path, std::string& error_message)
@@ -207,8 +292,13 @@ bool parse_allow_list(const std::string& text, std::vector<AllowRule>& rules, st
         }
         if (!platform::parse_numeric_address(address.c_str(), rule.address))
         {
-            error_message = "invalid address in the allow list: " + item;
-            return false;
+            // the system may lack IPv6 (Windows XP): the IPv6 text is parsed here then
+            if (address.find(':') == std::string::npos || !parse_ipv6_text(address, rule.address.bytes))
+            {
+                error_message = "invalid address in the allow list: " + item;
+                return false;
+            }
+            rule.address.family = 6;
         }
         const int max_bits = rule.address.family == 4 ? 32 : 128;
         rule.prefix_bits = max_bits;

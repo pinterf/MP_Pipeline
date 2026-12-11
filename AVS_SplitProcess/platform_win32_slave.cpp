@@ -89,14 +89,39 @@ static struct InputState
     std::string error;          // the read error
 } input_state;
 
-// false: the end of the input (broken pipe: the master closed it) or an error (error set)
+// false: the end of the input (broken pipe: the master closed it) or an error (error set).
+// The input is an anonymous pipe, a synchronous handle: a ReadFile waiting on it would block every
+// other I/O call on the same handle in this process. On Windows XP the initialization of a DLL
+// loaded meanwhile (avisynth.dll at the start, plugins while the script runs) queries stdin under
+// the loader lock: a deadlock. So the reader waits with PeekNamedPipe and reads only what is there.
 static bool read_input(HANDLE stdin_handle, void* data, DWORD size, std::string& error)
 {
+    static const bool is_pipe = GetFileType(stdin_handle) == FILE_TYPE_PIPE;
     char* p = (char*)data;
     while (size > 0)
     {
+        DWORD want = size;
+        if (is_pipe)
+        {
+            DWORD available = 0;
+            if (!PeekNamedPipe(stdin_handle, NULL, 0, NULL, &available, NULL))
+            {
+                const DWORD code = GetLastError();
+                if (code != ERROR_BROKEN_PIPE)
+                {
+                    error = error_text("PeekNamedPipe", code);
+                }
+                return false;
+            }
+            if (available == 0)
+            {
+                Sleep(10);
+                continue;
+            }
+            want = available < size ? available : size;
+        }
         DWORD bytes_read = 0;
-        if (!ReadFile(stdin_handle, p, size, &bytes_read, NULL))
+        if (!ReadFile(stdin_handle, p, want, &bytes_read, NULL))
         {
             const DWORD code = GetLastError();
             if (code != ERROR_BROKEN_PIPE)
