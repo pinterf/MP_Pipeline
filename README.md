@@ -97,6 +97,8 @@ there starts its slave, the frames, frame properties and audio come over TCP. An
 remote except the last one (it runs in the host application). With `### branch` every branch
 process runs on that machine; with several hosts (`### remote: render1, render2`) the branch
 processes run on them in turn. `### platform` and `### dll` apply there.
+Documentation/MP_Pipeline_network_demo.avs is a complete example with the setup steps: a block on
+the other machine, every frame checked against a local copy.
 
 ```
 MP_Pipeline("""
@@ -393,6 +395,8 @@ In short (2.0 to 2.2):
 * Linux aarch64: builds natively and passes the tests, on a Raspberry Pi 5 (Raspberry Pi OS, GCC 14,
   AviSynth+ with interface V15: the 16 bit float formats too); also as the remote machine of a
   Windows x64 master.
+* Documentation: remote blocks, read-ahead, firewall and antivirus notes; new demo script
+  Documentation/MP_Pipeline_network_demo.avs (with the agent setup).
 * Tests: remote_*.avs and audio_remote*.avs with two test agents; run_tests.ps1 -Transport tcp;
   tests/NetBench (speed); avs_run -access / -hash; formats_half_a/b.avs and
   error_format_half_old_core.avs (16 bit float).
