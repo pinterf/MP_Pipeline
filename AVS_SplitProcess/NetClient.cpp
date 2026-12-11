@@ -3,7 +3,7 @@
 #define NETCLIENT_IMPLEMENTATION
 #include "NetClient.h"
 #include "SafeEnv.h"
-#include "SharedMemoryCommon.h" // get_transfer_planes, is_v13_pixel_type
+#include "SharedMemoryCommon.h" // get_transfer_planes, check_pixel_type_supported
 #include "TwoSidedLock.h"       // PeerLostError
 
 #include <algorithm>
@@ -128,22 +128,9 @@ NetClient::NetClient(const NetClient_parameter_storage_t& o, IScriptEnvironment*
         env->ThrowError("MPP_NetClient: the server has %u clips, clip_index %d is invalid.", (unsigned)_connection->clips.size(), _clip_index);
     }
     _vi = _connection->clips[_clip_index];
+    // before any VideoInfo function: an older core does not know a newer format
+    check_pixel_type_supported(_vi.pixel_type, "MPP_NetClient", env);
     _read_ahead = read_ahead_frames(_vi);
-    if (is_v13_pixel_type(_vi.pixel_type))
-    {
-        bool supported = true;
-        try
-        {
-            env->CheckVersion(13);
-        } catch (const AvisynthError&) {
-            supported = false;
-        }
-        if (!supported)
-        {
-            env->ThrowError("MPP_NetClient: the upstream clip format (YA, 4:4:0, or 4:1:1 / 4:1:0 with alpha or more than 8 bits) "
-                "needs AviSynth+ interface V13 or later in this process.");
-        }
-    }
 }
 
 std::shared_ptr<NetClientConnection> NetClient::connect(IScriptEnvironment* env)

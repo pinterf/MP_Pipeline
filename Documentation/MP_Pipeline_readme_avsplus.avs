@@ -221,6 +221,10 @@ with interface version 13: YA (Y plus alpha), 4:4:0, and 4:1:1 / 4:1:0 with more
 or with alpha. Such a clip needs AviSynth+ with interface version 13 or later in the
 receiving process as well, otherwise the script stops with an error message.
 
+The 16 bit float (half) formats of interface version 15 (YUV420PH ... YUVA410PH, YH, YAH,
+RGBPH, RGBAPH) are passed too; they need AviSynth+ with interface version 15 or later in the
+receiving process.
+
 #######################################################
 
 Frame properties (AviSynth+)

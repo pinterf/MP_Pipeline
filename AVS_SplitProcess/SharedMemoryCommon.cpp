@@ -15,7 +15,6 @@ namespace {
 // format family without bit depth and plane order, see VideoInfo::IsYA etc. in the core
 inline int format_family(int pixel_type) { return pixel_type & VideoInfo::CS_PLANAR_MASK & ~VideoInfo::CS_Sample_Bits_Mask & VideoInfo::CS_PLANAR_FILTER; }
 inline bool is_family(int pixel_type, int generic) { return format_family(pixel_type) == (generic & VideoInfo::CS_PLANAR_FILTER); }
-}
 
 bool is_v13_pixel_type(int pixel_type)
 {
@@ -31,6 +30,51 @@ bool is_v13_pixel_type(int pixel_type)
     // 8 bit 4:1:1 (YV411) and 4:1:0 (YUV9) are old formats
     return (is_family(pixel_type, VideoInfo::CS_GENERIC_YUV411) || is_family(pixel_type, VideoInfo::CS_GENERIC_YUV410))
         && (pixel_type & VideoInfo::CS_Sample_Bits_Mask) != VideoInfo::CS_Sample_Bits_8;
+}
+}
+
+int pixel_type_interface_version(int pixel_type, const char** what)
+{
+    // the sample bits field is a planar format's (packed formats use those bits otherwise)
+    if ((pixel_type & VideoInfo::CS_PLANAR) && (pixel_type & VideoInfo::CS_Sample_Bits_Mask) == VideoInfo::CS_Sample_Bits_F16)
+    {
+        if (what)
+        {
+            *what = "16 bit float (half)";
+        }
+        return 15;
+    }
+    if (is_v13_pixel_type(pixel_type))
+    {
+        if (what)
+        {
+            *what = "YA, 4:4:0, or 4:1:1 / 4:1:0 with alpha or more than 8 bits";
+        }
+        return 13;
+    }
+    return 0;
+}
+
+void check_pixel_type_supported(int pixel_type, const char* filter_name, IScriptEnvironment* env)
+{
+    const char* what = "";
+    const int version = pixel_type_interface_version(pixel_type, &what);
+    if (version == 0)
+    {
+        return;
+    }
+    bool supported = true;
+    try
+    {
+        env->CheckVersion(version);
+    } catch (const AvisynthError&) {
+        supported = false;
+    }
+    if (!supported)
+    {
+        env->ThrowError("%s: the upstream clip format (%s) needs AviSynth+ interface V%d or later in this process.",
+            filter_name, what, version);
+    }
 }
 
 int get_transfer_planes(const VideoInfo& vi, int planes[4])

@@ -84,7 +84,8 @@ Every statement is described, with a full example script, in Documentation/MP_Pi
 ## Frame properties, pixel formats and audio
 
 With AviSynth+ the frame properties travel with the frames (also between win32 and win64), and all pixel
-formats can be passed, including YA, 4:4:0, and 4:1:1 / 4:1:0 of interface V13. The audio is passed
+formats can be passed, including YA, 4:4:0, and 4:1:1 / 4:1:0 of interface V13 and the 16 bit float
+(half) formats of interface V15 (YUV420PH ... YH, YAH, RGBPH). The audio is passed
 too, in any sample type and channel count. The requirements and the limits are in the documentation
 script mentioned above; Documentation/MP_Pipeline_frameprops_demo.avs and
 MP_Pipeline_audio_demo.avs are examples.
@@ -371,13 +372,17 @@ See the comments in the files.
   computed. Before, every step back cleared the block's cache, and the block then computed the
   frames after it again, which the next step back had to wait for: stepping back through a slow
   block (30 frames forward, 10 back) is 1.45x faster with shared memory, 1.48x over TCP.
+* avisynth.h of AviSynth+ interface V15. The 16 bit float (half) formats (YUV420PH ... YUVA410PH, YH,
+  YAH, RGBPH, RGBAPH) are passed between the processes. Such a clip needs AviSynth+ with interface
+  V15 or later in the receiving process too, otherwise a clear error says so.
 * Tests: remote_*.avs and audio_remote*.avs with two test agents; run_tests.ps1 -Transport tcp;
-  tests/NetBench (speed); avs_run -access / -hash.
+  tests/NetBench (speed); avs_run -access / -hash; formats_half_a/b.avs and
+  error_format_half_old_core.avs (16 bit float).
 
 In short (2.0 and 2.1):
   - Audio is passed between the processes (2.1)
   - Frame properties are passed between the processes
-  - AviSynth+ interface V13 pixel formats: YA, 4:4:0, 4:1:1 / 4:1:0
+  - AviSynth+ interface V13 pixel formats: YA, 4:4:0, 4:1:1 / 4:1:0; V15 16 bit float (half) formats (2.2)
   - Portable source, no longer tied to MSVC: builds with MSVC, ClangCL, GCC and Clang (MinGW, llvm-mingw)
   - CMake build (CMakeLists.txt) next to the Visual Studio solution: MinGW, llvm-mingw and Linux
   - Windows on ARM64 (aarch64) build

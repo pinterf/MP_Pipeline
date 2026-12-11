@@ -8,7 +8,8 @@
 # audio_*.avs scenarios run with avs_run -audio, once with MP_Pipeline and once without it (-plain):
 # the audio sample hashes of the two runs must be the same.
 # "### platform" is Windows only and ignored on Linux: the scenarios with a slave of the other
-# bitness run with a native slave here, except error_format_old_core (needs a newer slave core).
+# bitness run with a native slave here, except error_format_old_core and error_format_half_old_core
+# (they need a newer slave core).
 #
 # usage: run_tests.sh <build dir> [scenario ...]
 #   <build dir>: the CMake build folder (its AVS_SplitProcess/ has libmp_pipeline.so, the slave and
@@ -37,7 +38,7 @@ for f in "$plugin" "$plugin.slave" "$host"; do
 done
 
 # needs a slave core newer than the master's: no slave of the other bitness here
-cross_only="error_format_old_core"
+cross_only="error_format_old_core error_format_half_old_core"
 
 if [ $# -gt 0 ]; then
   scenarios="$*"

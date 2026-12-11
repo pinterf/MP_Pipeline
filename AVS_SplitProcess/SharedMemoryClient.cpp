@@ -43,23 +43,9 @@ SharedMemoryClient::SharedMemoryClient(const SharedMemoryClient_parameter_storag
     _props_caps(detect_frame_props_caps(env))
 {
     check_shutting_down(env);
-    if (is_v13_pixel_type(_vi.pixel_type))
-    {
-        // the VideoInfo functions of an older core don't know the format (and V13 linkage
-        // entries like VideoInfo::IsYA are missing there)
-        bool supported = true;
-        try
-        {
-            env->CheckVersion(13);
-        } catch (const AvisynthError&) {
-            supported = false;
-        }
-        if (!supported)
-        {
-            env->ThrowError("SharedMemoryClient: the upstream clip format (YA, 4:4:0, or 4:1:1 / 4:1:0 with alpha or more than 8 bits) "
-                "needs AviSynth+ interface V13 or later in this process.");
-        }
-    }
+    // the VideoInfo functions of an older core don't know a newer format (and its linkage entries,
+    // like VideoInfo::IsYA or IsFloat16, are missing there)
+    check_pixel_type_supported(_vi.pixel_type, "SharedMemoryClient", env);
     // _vi has the audio of the upstream clip (none with "### audio: off" there)
     for (int i = 0; i < 2; i++)
     {

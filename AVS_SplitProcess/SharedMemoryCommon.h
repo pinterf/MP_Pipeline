@@ -45,9 +45,15 @@ static const uint32_t AUDIO_BUFFER_SIZE = 1024 * 1024;
 // Uses only VideoInfo functions older than interface V13, also for the V13 formats.
 int get_transfer_planes(const VideoInfo& vi, int planes[4]);
 
-// pixel_type is a format introduced by AviSynth+ interface V13 (YA, 4:4:0, alpha or more than
-// 8 bits for 4:1:1 and 4:1:0); an older core in the process can't create its frames
-bool is_v13_pixel_type(int pixel_type);
+// The AviSynth+ interface version a process needs for frames of pixel_type (its core must know the
+// format: an older one computes wrong plane sizes and lacks the VideoInfo linkage entries): 15 for
+// 16 bit float (half) samples, 13 for the V13 formats (YA, 4:4:0, alpha or more than 8 bits for
+// 4:1:1 and 4:1:0), 0 for the others. what: the formats, for a message.
+int pixel_type_interface_version(int pixel_type, const char** what = nullptr);
+
+// Throws (env->ThrowError, the message starts with filter_name) when the core of this process does
+// not know pixel_type, see pixel_type_interface_version.
+void check_pixel_type_supported(int pixel_type, const char* filter_name, IScriptEnvironment* env);
 
 typedef enum _request_type_t
 {
