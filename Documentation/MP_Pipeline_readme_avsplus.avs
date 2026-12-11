@@ -192,7 +192,7 @@ always removed the audio).
 
 ### remote: <host>[:<port>][, <host>[:<port>]...]
 
-In development (after 2.1). Runs the block on another machine, started by the agent running there
+Since 2.2. Runs the block on another machine, started by the agent running there
 (MP_Pipeline.dll.slave.exe --agent, default port 22055); the frames, frame properties and audio
 come over TCP. Any block but the last one (that runs in the host application). Several hosts: for
 a ### branch block, its processes run on them in turn. host: a name of the [hosts] section of

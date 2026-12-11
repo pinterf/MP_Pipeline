@@ -9,10 +9,10 @@ Typical uses:
   work ahead of the frame requests.
 - Mixed bitness: a 32 bit filter in a 64 bit host, or the other way round ("### platform", Windows x86 / x64).
 - A different AviSynth version for a block ("### dll").
-- Another machine for a block, or for the processes of a branch ("### remote", in development).
+- Another machine for a block, or for the processes of a branch ("### remote", since 2.2).
 
 Works with AviSynth+ and AviSynth 2.6 (classic). Platforms: Windows x86, x64 and ARM64, Linux x86-64.
-Current version: 2.1, see the change log below.
+Current version: 2.2, see the change log below.
 
 ## Contents
 
@@ -92,7 +92,7 @@ MP_Pipeline_audio_demo.avs are examples.
 
 ## Remote blocks (network)
 
-In development (after 2.1). `### remote: host[:port]` runs a block on another machine: the agent
+Since 2.2. `### remote: host[:port]` runs a block on another machine: the agent
 there starts its slave, the frames, frame properties and audio come over TCP. Any block can be
 remote except the last one (it runs in the host application). With `### branch` every branch
 process runs on that machine; with several hosts (`### remote: render1, render2`) the branch
@@ -353,7 +353,18 @@ See the comments in the files.
 
 ## Change log
 
-2.2 (in progress) pinterf
+In short (2.0 to 2.2):
+  - Network option: script blocks on other machines ("### remote"), run by an agent there (2.2)
+  - Audio is passed between the processes (2.1)
+  - Frame properties are passed between the processes
+  - AviSynth+ interface V13 pixel formats: YA, 4:4:0, 4:1:1 / 4:1:0; V15 16 bit float (half) formats (2.2)
+  - Portable source, no longer tied to MSVC: builds with MSVC, ClangCL, GCC and Clang (MinGW, llvm-mingw)
+  - CMake build (CMakeLists.txt) next to the Visual Studio solution: MinGW, llvm-mingw and Linux
+  - Windows on ARM64 (aarch64) build
+  - Linux support (x86-64)
+  - Many stability fixes and clearer error messages
+
+2.2 (20261211) pinterf
 * Network option: a script block on another machine ("### remote: host[:port]", any block but the
   last), run by the agent there (MP_Pipeline.dll.slave.exe --agent, one port, default 22055); a
   branch block over several hosts ("### remote: host1, host2"). The master never listens: it opens
@@ -378,16 +389,6 @@ See the comments in the files.
 * Tests: remote_*.avs and audio_remote*.avs with two test agents; run_tests.ps1 -Transport tcp;
   tests/NetBench (speed); avs_run -access / -hash; formats_half_a/b.avs and
   error_format_half_old_core.avs (16 bit float).
-
-In short (2.0 and 2.1):
-  - Audio is passed between the processes (2.1)
-  - Frame properties are passed between the processes
-  - AviSynth+ interface V13 pixel formats: YA, 4:4:0, 4:1:1 / 4:1:0; V15 16 bit float (half) formats (2.2)
-  - Portable source, no longer tied to MSVC: builds with MSVC, ClangCL, GCC and Clang (MinGW, llvm-mingw)
-  - CMake build (CMakeLists.txt) next to the Visual Studio solution: MinGW, llvm-mingw and Linux
-  - Windows on ARM64 (aarch64) build
-  - Linux support (x86-64)
-  - Many stability fixes and clearer error messages
 
 2.1 (20261119) pinterf
 * Audio is passed between the processes (up to 2.0 it was removed): every sample type and channel
