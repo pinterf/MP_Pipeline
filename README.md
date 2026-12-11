@@ -11,7 +11,7 @@ Typical uses:
 - A different AviSynth version for a block ("### dll").
 - Another machine for a block, or for the processes of a branch ("### remote", since 2.2).
 
-Works with AviSynth+ and AviSynth 2.6 (classic). Platforms: Windows x86, x64 and ARM64, Linux x86-64.
+Works with AviSynth+ and AviSynth 2.6 (classic). Platforms: Windows x86, x64 and ARM64, Linux x86-64 and aarch64.
 Current version: 2.2, see the change log below.
 
 ## Contents
@@ -334,7 +334,8 @@ audio) are TCPDeliver's. `### remote` uses no code of it.
     cmake --build build && sudo cmake --install build
   Output: libmp_pipeline.so and libmp_pipeline.so.slave, installed together into lib/avisynth (the
   slave must be next to the plugin). "### dll:" takes a libavisynth.so path. Tested on Ubuntu 26.04
-  (GCC 15, Clang 21, AviSynth+ 3.7.6) and Ubuntu 22.04 (GCC 13, AviSynth+ 3.7.5).
+  (GCC 15, Clang 21, AviSynth+ 3.7.6), Ubuntu 22.04 (GCC 13, AviSynth+ 3.7.5) and Raspberry Pi OS on a
+  Raspberry Pi 5 (aarch64, GCC 14, AviSynth+ with interface V15).
 
 ## Tests
 
@@ -361,7 +362,7 @@ In short (2.0 to 2.2):
   - Portable source, no longer tied to MSVC: builds with MSVC, ClangCL, GCC and Clang (MinGW, llvm-mingw)
   - CMake build (CMakeLists.txt) next to the Visual Studio solution: MinGW, llvm-mingw and Linux
   - Windows on ARM64 (aarch64) build
-  - Linux support (x86-64)
+  - Linux support: x86-64, and aarch64 (Raspberry Pi 5) since 2.2
   - Many stability fixes and clearer error messages
 
 2.2 (20261211) pinterf
@@ -388,7 +389,10 @@ In short (2.0 to 2.2):
   V15 or later in the receiving process too, otherwise a clear error says so.
 * Fix (Windows XP): a slave could hang at the start (its reader of the master's messages blocked the
   initialization of avisynth.dll); the agent did not start with its default allow list (XP without
-  IPv6 could not parse ::1). Tested on XP SP3 and on Linux aarch64 (Raspberry Pi 5) too.
+  IPv6 could not parse ::1). Tested on Windows XP SP3 (32 bit).
+* Linux aarch64: builds natively and passes the tests, on a Raspberry Pi 5 (Raspberry Pi OS, GCC 14,
+  AviSynth+ with interface V15: the 16 bit float formats too); also as the remote machine of a
+  Windows x64 master.
 * Tests: remote_*.avs and audio_remote*.avs with two test agents; run_tests.ps1 -Transport tcp;
   tests/NetBench (speed); avs_run -access / -hash; formats_half_a/b.avs and
   error_format_half_old_core.avs (16 bit float).
